@@ -1,0 +1,7 @@
+/target
+/config.json
+/state.json
+/token
+*.token
+*.local.json
+.DS_Store

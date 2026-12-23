@@ -1,0 +1,21 @@
+{
+  "zone": "example.com",
+  "zone_id": "",
+  "api_token": "your-cloudflare-api-token",
+  "state_file": "",
+  "log_file": "",
+  "debounce_ms": 2000,
+  "curl_extra_args": [],
+  "records": [
+    {
+      "name": "device.example.com",
+      "type": "AAAA",
+      "interface": "en0",
+      "ttl": 120,
+      "proxied": false,
+      "exclude_temporary": true,
+      "prefer_eui64": false,
+      "comment": "managed by cf-ddns"
+    }
+  ]
+}

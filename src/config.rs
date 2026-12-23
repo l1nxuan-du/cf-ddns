@@ -1,0 +1,401 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RecordType {
+    #[default]
+    #[serde(rename = "AAAA")]
+    Aaaa,
+    #[serde(rename = "A")]
+    A,
+}
+
+impl RecordType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RecordType::Aaaa => "AAAA",
+            RecordType::A => "A",
+        }
+    }
+}
+
+fn default_debounce_ms() -> u64 {
+    2000
+}
+
+fn default_ttl() -> u32 {
+    120
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RecordConfig {
+    pub name: String,
+    #[serde(rename = "type", default)]
+    pub record_type: RecordType,
+    pub interface: String,
+    #[serde(default = "default_ttl")]
+    pub ttl: u32,
+    #[serde(default)]
+    pub proxied: bool,
+    #[serde(default = "default_true")]
+    pub exclude_temporary: bool,
+    #[serde(default)]
+    pub prefer_eui64: bool,
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+impl RecordConfig {
+    pub fn state_key(&self) -> String {
+        format!(
+            "{}:{}",
+            self.record_type.as_str(),
+            self.name.to_ascii_lowercase()
+        )
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub zone: Option<String>,
+    #[serde(default)]
+    pub zone_id: Option<String>,
+    #[serde(default)]
+    pub api_token: Option<String>,
+    #[serde(default)]
+    pub api_token_file: Option<String>,
+    #[serde(default)]
+    pub state_file: Option<String>,
+    #[serde(default)]
+    pub log_file: Option<String>,
+    #[serde(default = "default_debounce_ms")]
+    pub debounce_ms: u64,
+    #[serde(default)]
+    pub curl_path: Option<String>,
+    #[serde(default)]
+    pub curl_extra_args: Vec<String>,
+    pub records: Vec<RecordConfig>,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
+        let cfg: Config = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let has_zone = self
+            .zone
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let has_zone_id = self
+            .zone_id
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !has_zone && !has_zone_id {
+            return Err("config must specify either `zone` or `zone_id`".into());
+        }
+        if self.records.is_empty() {
+            return Err("config `records` must contain at least one entry".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for rec in &self.records {
+            if rec.name.trim().is_empty() {
+                return Err("record `name` cannot be empty".into());
+            }
+            if rec.interface.trim().is_empty() {
+                return Err(format!("record `{}` must specify `interface`", rec.name));
+            }
+            let key = rec.state_key();
+            if !seen.insert(key.clone()) {
+                return Err(format!("duplicate record entry `{key}` in config"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resolve_api_token(&self, config_path: &Path) -> Result<String, String> {
+        let raw = if let Ok(v) = std::env::var("CF_DDNS_API_TOKEN") {
+            v
+        } else if let Some(inline) = self
+            .api_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            inline.to_string()
+        } else if let Some(f) = self
+            .api_token_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let path = resolve_path(f, config_path);
+            fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read api_token_file {}: {e}", path.display()))?
+        } else {
+            String::new()
+        };
+
+        let token = raw.trim().to_string();
+        if token.is_empty() {
+            return Err(
+                "Cloudflare API token is empty (set `api_token` in config.json, `api_token_file`, or CF_DDNS_API_TOKEN)"
+                    .into(),
+            );
+        }
+        if token
+            .bytes()
+            .any(|b| !(0x21..=0x7e).contains(&b) || b == b'"' || b == b'\\')
+        {
+            return Err(
+                "Cloudflare API token contains illegal control/whitespace/quote characters".into(),
+            );
+        }
+        Ok(token)
+    }
+
+    pub fn resolve_state_path(&self, config_path: &Path) -> PathBuf {
+        if let Some(ref s) = self.state_file {
+            if !s.trim().is_empty() {
+                return resolve_path(s, config_path);
+            }
+        }
+        config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("state.json")
+    }
+
+    pub fn resolve_log_path(&self, config_path: &Path) -> Option<PathBuf> {
+        self.log_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| resolve_path(s, config_path))
+    }
+
+    pub fn curl_bin(&self) -> &str {
+        if let Some(ref p) = self.curl_path {
+            if !p.trim().is_empty() {
+                return p.trim();
+            }
+        }
+        if cfg!(windows) {
+            "curl.exe"
+        } else {
+            "curl"
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RecordState {
+    pub record_id: String,
+    pub last_ip: String,
+    pub updated_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct State {
+    #[serde(default)]
+    pub zone_name: Option<String>,
+    #[serde(default)]
+    pub zone_id: Option<String>,
+    #[serde(default)]
+    pub records: BTreeMap<String, RecordState>,
+}
+
+impl State {
+    pub fn load(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Err(_) => State::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create state dir {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("failed to serialize state: {e}"))?;
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        write_private_file(&tmp, format!("{body}\n").as_bytes())
+            .map_err(|e| format!("failed to write temp state {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!(
+                "failed to replace state {} -> {}: {e}",
+                tmp.display(),
+                path.display()
+            )
+        })?;
+        Ok(())
+    }
+}
+
+fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub fn expand_tilde(input: &str) -> PathBuf {
+    if let Some(rest) = input.strip_prefix("~/") {
+        if let Some(home) = home_dir() {
+            return home.join(rest);
+        }
+    } else if input == "~" {
+        if let Some(home) = home_dir() {
+            return home;
+        }
+    }
+    PathBuf::from(input)
+}
+
+fn resolve_path(input: &str, config_path: &Path) -> PathBuf {
+    let expanded = expand_tilde(input);
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(expanded)
+    }
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+pub fn default_config_path() -> PathBuf {
+    if cfg!(windows) {
+        if let Some(base) = std::env::var_os("APPDATA").or_else(|| std::env::var_os("ProgramData"))
+        {
+            return PathBuf::from(base).join("cf-ddns").join("config.json");
+        }
+    }
+    if let Some(home) = home_dir() {
+        return home.join(".config").join("cf-ddns").join("config.json");
+    }
+    PathBuf::from("config.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cfg() -> Config {
+        Config {
+            zone: Some("example.com".into()),
+            zone_id: None,
+            api_token: Some("valid-token-123".into()),
+            api_token_file: None,
+            state_file: None,
+            log_file: None,
+            debounce_ms: 2000,
+            curl_path: None,
+            curl_extra_args: vec![],
+            records: vec![RecordConfig {
+                name: "dev.example.com".into(),
+                record_type: RecordType::Aaaa,
+                interface: "en0".into(),
+                ttl: 120,
+                proxied: false,
+                exclude_temporary: true,
+                prefer_eui64: false,
+                comment: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn validates_zone_and_duplicate_records() {
+        assert!(sample_cfg().validate().is_ok());
+
+        let mut no_zone = sample_cfg();
+        no_zone.zone = None;
+        assert!(no_zone.validate().is_err());
+
+        let mut dup = sample_cfg();
+        let mut second = dup.records[0].clone();
+        second.name = "DEV.EXAMPLE.COM".into();
+        dup.records.push(second);
+        assert!(dup.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_control_chars_in_token() {
+        let mut cfg = sample_cfg();
+        cfg.api_token = Some("bad\"token".into());
+        assert!(cfg
+            .resolve_api_token(Path::new("/tmp/config.json"))
+            .is_err());
+
+        cfg.api_token = Some("bad\0token".into());
+        assert!(cfg
+            .resolve_api_token(Path::new("/tmp/config.json"))
+            .is_err());
+
+        cfg.api_token = Some("bad token".into());
+        assert!(cfg
+            .resolve_api_token(Path::new("/tmp/config.json"))
+            .is_err());
+    }
+
+    #[test]
+    fn state_save_and_load_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("cf-ddns-test-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let mut s = State {
+            zone_name: Some("example.com".into()),
+            zone_id: Some("zone123".into()),
+            records: BTreeMap::new(),
+        };
+        s.records.insert(
+            "AAAA:dev.example.com".into(),
+            RecordState {
+                record_id: "rec456".into(),
+                last_ip: "2001:db8::1".into(),
+                updated_at_unix: 1_700_000_000,
+            },
+        );
+        s.save(&path).unwrap();
+        let loaded = State::load(&path);
+        assert_eq!(loaded.zone_id.as_deref(), Some("zone123"));
+        assert_eq!(
+            loaded.records.get("AAAA:dev.example.com").unwrap().last_ip,
+            "2001:db8::1"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

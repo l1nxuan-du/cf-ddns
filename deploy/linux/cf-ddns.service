@@ -1,0 +1,18 @@
+[Unit]
+Description=cf-ddns event-driven Cloudflare DDNS daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cf-ddns watch --config /etc/cf-ddns/config.json
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/cf-ddns /var/lib/cf-ddns
+
+[Install]
+WantedBy=multi-user.target
