@@ -1,35 +1,46 @@
-<h1 align="center">cf-ddns</h1>
+# cf-ddns
 
-<p align="center">Event-driven, zero-polling Cloudflare DDNS for macOS, Linux, and Windows.</p>
+[简体中文](README.zh-CN.md)
 
-<p align="center"><a href="README.zh-CN.md">简体中文</a></p>
+`cf-ddns` updates Cloudflare DNS records when an interface changes address. It listens for network events on macOS, Linux and Windows without polling or opening a listening port.
 
-`cf-ddns` listens to OS network address events instead of polling, reads addresses directly from the configured network interface (avoiding unrelated TUN/proxy interfaces), excludes OS-marked temporary IPv6 addresses by default (`exclude_temporary: true`, configurable), and invokes system `curl` on initial discovery, when the selected IP or record settings (`ttl`, `proxied`, explicit `comment`) differ from the local state cache, on transient-failure retries, on `status --remote`, or on forced refresh (`sync --force` / `SIGHUP` / `systemctl reload`). Zero listening ports.
+Use `AAAA` for global IPv6 or `A` for public IPv4. The address must belong to the interface itself. Behind IPv4 NAT, `cf-ddns` cannot discover the router's public address.
 
-> Observed footprint note: on macOS arm64 (`v0.1.0`, idle 128s), parent daemon RSS was ~944 KiB (`top` MEM 1648K); with a stub `curl`, MEM was 1808K at forced refreshes 250 and 500 (2 threads). Transient `curl` subprocesses are excluded. Cross-platform private memory is not guaranteed to stay under a fixed threshold.
+## First sync
 
-It is built for devices with a global IPv6 address or a direct public IPv4 address (VPS/router), not LAN hosts behind IPv4-only NAT.
+### 1. Build and find your interface
 
-## Setup
-
-Requires Rust stable to build, system `curl` at runtime, and a Cloudflare API Token scoped to your zone with **Zone → DNS → Edit** (plus **Zone → Zone → Read** if you omit `zone_id`).
-
-1. Build and check your physical interface name:
+Install stable Rust and make sure the system `curl` is available at runtime. Run these commands from the repository root. In PowerShell, use `.\target\release\cf-ddns.exe` for the executable.
 
 ```sh
 cargo build --locked --release
 ./target/release/cf-ddns interfaces
 ```
 
-2. Create `config.json` (default: `~/.config/cf-ddns/config.json` on Unix, `%APPDATA%\cf-ddns\config.json` on Windows; set `chmod 600` on Unix):
+Find your address in a row with `GLOBAL` set to `yes` and copy the interface name. By default, `cf-ddns` skips addresses the OS marks as temporary.
+
+### 2. Configure one record
+
+[Create a Cloudflare API token](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/) scoped to your zone. Grant **Zone → DNS → Edit**. For the `zone` lookup below, also grant **Zone → Zone → Read**. Supply `zone_id` instead of `zone` to skip the lookup.
+
+Create the configuration directory and save the token in a plain text file named `token` beside `config.json`. Keep both files private.
+
+| Platform | Default CLI configuration |
+| --- | --- |
+| macOS and Linux | `~/.config/cf-ddns/config.json` |
+| Windows | `%APPDATA%\cf-ddns\config.json` |
+
+On Unix, use mode `700` for the directory and `600` for both files. To use another configuration, append `--config <path>` to `sync`, `status` or `watch`.
+
+Save this as `config.json`, replacing the zone, full hostname and interface. Set `type` to `A` for IPv4.
 
 ```json
 {
   "zone": "example.com",
-  "api_token": "your-cloudflare-api-token",
+  "api_token_file": "token",
   "records": [
     {
-      "name": "device.example.com",
+      "name": "home.example.com",
       "type": "AAAA",
       "interface": "en0"
     }
@@ -37,71 +48,111 @@ cargo build --locked --release
 }
 ```
 
-3. Verify and run the first sync (`status` checks local cache only; pass `--remote` for a read-only Cloudflare check without writing DNS):
+### 3. Preview, publish and verify
+
+Preview the selected address against the local cache, then read the record from Cloudflare. Neither command writes DNS.
 
 ```sh
 ./target/release/cf-ddns sync --dry-run
-./target/release/cf-ddns sync
-./target/release/cf-ddns status           # local cache only: [LOCAL MATCH; UNVERIFIED]
-./target/release/cf-ddns status --remote  # read-only API check: [REMOTE SYNCED]
+./target/release/cf-ddns status --remote
 ```
 
-### Synchronization and recovery
+`[REMOTE MISSING]` is expected for a new hostname. **The example sets a 120-second TTL and disables proxying**, exposing the address even if the record was previously proxied. To keep proxying enabled, set `"proxied": true` on the record.
 
-- Records are identified by full name and type within a zone. Before writing, the client checks Cloudflare, creates a missing record, updates a unique match, and stops that record on ambiguity. To select one of several matches, set `record_id` on that entry. A pinned record must match the ID, name and type. A missing or mismatched target is an error and will never be replaced automatically. Use Punycode for internationalized names.
-- `sync --dry-run` uses only local addresses and cache. A cache hit cannot detect manual remote changes. Use `status --remote` to check and `sync --force` to repair. Without `zone_id`, remote checks and forced refreshes resolve the zone again.
-- For monitoring, use `status --remote --check`. Exit codes are 0 for all matched, 1 for errors including ambiguous targets, 2 for usage errors, and 3 for missing records, drift or no eligible local IP. Errors take precedence. Without `--check`, differences are informational.
-- `watch` re-reads config, token and state on network events, retries and forced refreshes. On Unix, send SIGHUP after editing for immediate reload (`systemctl reload cf-ddns` on Linux). On invalid configuration it keeps the last valid settings, suspends writes and logs the error. Failures retry after 5, 15, 45, 120 and 300 seconds, then every 300 seconds until recovery. No eligible IP leaves DNS intact until a network event.
-- Use a separate state file for each configuration. Writers share an adjacent `.lock` file. On contention `sync` fails and `watch` retries. Leave the lock file in place. Use distinct paths for config, token, log and state.
+Once you have checked the settings, publish the address and verify it through the Cloudflare API.
 
-<details>
-<summary>All configuration options & CLI flags</summary>
+```sh
+./target/release/cf-ddns sync
+./target/release/cf-ddns status --remote --check
+```
 
-See [config.example.json](config.example.json) for a full template.
+Look for `[REMOTE SYNCED]` on each record. If you see `[NO ELIGIBLE IP]` or `SKIP`, check the interface, address family and flags with `interfaces`. A skipped record keeps its existing DNS value.
 
-- `zone` / `zone_id`: root domain or Cloudflare Zone ID (setting `zone_id` skips the initial zone lookup).
-- `api_token` / `api_token_file`: inline token or token file path (supports `~/`); env `CF_DDNS_API_TOKEN` takes precedence.
-- `state_file` / `log_file`: optional paths (default: `state.json` next to `config.json`, logs to stderr; `--log-file` overrides `log_file`).
-- `debounce_ms`: event coalescing window in ms (default `2000`; continuous bursts capped at `max(10s, debounce_ms)`).
-- `curl_path` / `curl_extra_args`: custom `curl` path or extra args (e.g. `["--noproxy", "*"]`). User curl config files are disabled. Use trusted executables and options and avoid trace files.
-- `records[]`: `name`, optional `record_id`, `type` (`"AAAA"` or `"A"`, default `"AAAA"`), `interface`, `ttl` (default `120`; `1` = Auto), `proxied` (default `false`), `exclude_temporary` (default `true`), `prefer_eui64` (default `false`), `comment` (when omitted, existing remote comments are preserved).
+## Keep DNS up to date
 
-CLI commands: `interfaces`, `sync [--dry-run] [--force]`, `status [--remote [--check]]`, `watch [--log-file <path>]` (all accept `-c|--config <path>`).
+Run `./target/release/cf-ddns watch` in the foreground or install a service below. The watcher syncs once at startup, then waits for network events.
 
-</details>
+### macOS · LaunchAgent
 
-## Run as a Service
-
-### macOS (LaunchAgent, no `sudo`)
+Run as the signed-in user, without `sudo`. The agent uses the default CLI configuration path.
 
 ```sh
 ./deploy/macos/install.sh
-launchctl kill SIGHUP "gui/$(id -u)/local.cf-ddns"   # force refresh
-./deploy/macos/uninstall.sh                          # uninstall (keeps config)
+tail -n 20 ~/Library/Logs/cf-ddns/stderr.log
 ```
 
-### Linux (systemd)
+### Linux · systemd
 
-Place your config at `/etc/cf-ddns/config.json` (`chmod 600`) with `"state_file": "/var/lib/cf-ddns/state.json"`, then install:
+Create `/etc/cf-ddns` and copy both files there as root with mode `600`. In `/etc/cf-ddns/config.json`, set `"state_file": "/var/lib/cf-ddns/state.json"` at the top level.
 
 ```sh
 sudo ./deploy/linux/install.sh
-sudo systemctl reload cf-ddns
-sudo ./deploy/linux/uninstall.sh
+sudo journalctl -u cf-ddns -n 20 --no-pager
 ```
 
-### Windows (Scheduled Task as `SYSTEM`)
+### Windows · Scheduled Task
 
-Use a dedicated installation directory. The installer restricts the directory, executable, config, token, log and state to SYSTEM and Administrators. Keep token and state under this directory where possible. External files and their parent directories must already be private. Unsafe paths are rejected. Re-run the installer after changing file paths.
-
-Place your config at `C:\ProgramData\cf-ddns\config.json` using absolute paths (do not use `~/`), then run from an elevated PowerShell:
+Use an elevated PowerShell session. Put `config.json` and `token` in a dedicated, private `%ProgramData%\cf-ddns` directory. The installer restricts managed files to SYSTEM and Administrators and starts the task as SYSTEM.
 
 ```powershell
 .\deploy\windows\Install-CfDdns.ps1
-.\deploy\windows\Uninstall-CfDdns.ps1
+Get-Content "$env:ProgramData\cf-ddns\cf-ddns.log" -Tail 20
 ```
 
-To upgrade on any platform, rebuild with `cargo build --locked --release` and re-run the install script.
+Use relative paths or absolute local drive paths. The installer rejects links and `~/`. External token and state files and their parent directories must already be private.
+
+**Before changing file paths** in an installed configuration, run `Stop-ScheduledTask -TaskName cf-ddns` in an elevated PowerShell session. Edit the paths, then rerun the installer so it checks permissions before restarting the task.
+
+## Checks and recovery
+
+For Linux and Windows services, pass the service configuration to `--config` and run checks as root or Administrator.
+
+| Command | Behavior |
+| --- | --- |
+| `status` | `[LOCAL MATCH; UNVERIFIED]` confirms a cache match without contacting Cloudflare. |
+| `status --remote` | Checks Cloudflare for manual edits without writing DNS. |
+| `status --remote --check` | Returns `0` if all match or `3` for drift, missing records or no eligible IP. Errors (`1`) and invalid flags (`2`) take precedence. |
+| `sync --force` | Bypasses the cache and writes every eligible record, even if it already matches. |
+
+A normal sync skips records that match the cache. Before writing, `cf-ddns` looks up the full name and type. It creates a missing record or updates a unique match. If several match, set `record_id` to choose one. A missing or mismatched pinned ID causes an error and never triggers a replacement.
+
+`watch` rereads the configuration, token and state on network events, retries and forced refreshes. A failed reload suspends writes. After a failure, retries wait 5, 15, 45 and 120 seconds, then repeat every 300 seconds.
+
+To reload and force a write immediately on Unix, send `SIGHUP`.
+
+- On macOS, run `launchctl kill SIGHUP "gui/$(id -u)/local.cf-ddns"`.
+- On Linux, run `sudo systemctl reload cf-ddns`.
+
+## Configuration reference
+
+See [config.example.json](config.example.json) for more options. Use one zone per configuration and one entry per hostname and type. For dual stack, add separate `A` and `AAAA` entries with the same name. Use Punycode for internationalized names.
+
+| Record option | Default | Effect |
+| --- | --- | --- |
+| `type` | `AAAA` | Selects IPv6 or, with `A`, IPv4. |
+| `ttl` | `120` | Seconds. Use `1` for Auto. |
+| `proxied` | `false` | Enables Cloudflare proxying and forces Auto TTL when true. |
+| `comment` | Omitted | Preserves the existing comment unless you supply one. |
+| `exclude_temporary` | `true` | Skips temporary addresses. |
+| `prefer_eui64` | `false` | When true, ranks EUI-64 addresses above secured addresses. Permanent addresses still take priority. |
+
+- **Credentials.** `CF_DDNS_API_TOKEN` takes precedence over `api_token`, then `api_token_file`. If you copy the template, remove its `api_token` placeholder before using a token file.
+- **Files.** Relative token, state and log paths in JSON resolve from the configuration directory. Give each configuration its own `state_file` (default `state.json`). Keep all paths distinct and leave the adjacent `.lock` file in place. If another writer holds the lock, `sync` fails and `watch` retries.
+- **Logging.** `watch` writes to stderr unless you set `log_file`. The CLI option `--log-file <path>` takes precedence.
+- **Network events.** `debounce_ms` groups events that arrive close together. The default is `2000` milliseconds.
+- **HTTP requests.** `curl_path` selects the executable and `curl_extra_args` adds arguments. User curl configuration files are disabled. Use a trusted executable and avoid tracing requests that contain your token.
+
+## Upgrade or uninstall
+
+To upgrade, rebuild with `cargo build --locked --release` and rerun your platform's installer.
+
+Uninstalling removes the service and binary. Configuration, credentials, state and DNS records remain in place.
+
+| Platform | Uninstall command |
+| --- | --- |
+| macOS | `./deploy/macos/uninstall.sh` |
+| Linux | `sudo ./deploy/linux/uninstall.sh` |
+| Windows (elevated PowerShell) | `.\deploy\windows\Uninstall-CfDdns.ps1` |
 
 ## License
 

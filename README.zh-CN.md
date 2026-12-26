@@ -1,35 +1,46 @@
-<h1 align="center">cf-ddns</h1>
+# cf-ddns
 
-<p align="center">面向 macOS、Linux、Windows 的事件驱动、零轮询 Cloudflare DDNS。</p>
+[English](README.md)
 
-<p align="center"><a href="README.md">English</a></p>
+`cf-ddns` 在网卡 IP 地址变化时自动更新 Cloudflare DNS 记录。它直接监听 macOS、Linux 和 Windows 的网络事件，无需定时轮询，也不占用监听端口。
 
-`cf-ddns` 直接监听操作系统网卡地址变化事件而非定时轮询，按配置的网卡名读取地址（避开无关 TUN/代理接口），默认排除系统标记的临时 IPv6 地址（`exclude_temporary: true`，可关闭），并在首次发现、本机地址或记录配置（`ttl`、`proxied`、显式 `comment`）与本地缓存不一致、失败重试、`status --remote` 只读核验或手动强制刷新（`sync --force` / `SIGHUP` / `systemctl reload`）时调用系统 `curl`。零监听端口。
+公网 IPv6 地址使用 `AAAA` 记录，公网 IPv4 地址使用 `A` 记录。地址必须直接分配给本机网卡。如果主机位于 IPv4 NAT 后面，`cf-ddns` 无法获取路由器的公网 IPv4 地址。
 
-> 资源说明：本机 macOS arm64 实测（`v0.1.0`，空闲 128 秒），父进程 RSS 约 944 KiB（`top` MEM 1648K）；以模拟 `curl` 执行强制刷新时，第 250、500 次采样 MEM 均为 1808K（2 线程）。该数据不含瞬态 `curl` 子进程，也不代表跨平台私有内存上限。
+## 首次同步
 
-适用于拥有公网 IPv6 或直接分配公网 IPv4 的设备（家宽 IPv6、VPS、路由器），不适用于纯 IPv4 NAT 后的内网主机。
+### 1. 构建并查找网卡
 
-## 快速开始
-
-构建需要 Rust stable，运行需要系统 `curl`，并在 Cloudflare 创建限定目标域名的 API Token（权限：`区域 -> DNS -> 编辑`；若不填 `zone_id` 另加 `区域 -> 区域 -> 读取`）。
-
-1. 构建并查看物理网卡名称：
+安装稳定版 Rust，并确保运行时能调用系统的 `curl`。在仓库根目录执行以下命令。使用 PowerShell 时，请将可执行文件路径换成 `.\target\release\cf-ddns.exe`。
 
 ```sh
 cargo build --locked --release
 ./target/release/cf-ddns interfaces
 ```
 
-2. 创建 `config.json`（Unix 默认 `~/.config/cf-ddns/config.json`，Windows 默认 `%APPDATA%\cf-ddns\config.json`；Unix 建议 `chmod 600`）：
+在 `GLOBAL` 为 `yes` 的行中找到要发布的地址，记下对应的网卡名。默认情况下，`cf-ddns` 会跳过操作系统标记为临时的地址。
+
+### 2. 配置一条 DNS 记录
+
+[创建 Cloudflare API 令牌](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/)，将授权范围限定到目标区域，并授予 **区域 → DNS → 编辑** 权限。下方示例通过 `zone` 查询区域 ID，还需授予 **区域 → 区域 → 读取** 权限。如果直接用 `zone_id` 替代 `zone`，就可以跳过这一步查询。
+
+创建配置目录，将令牌单独保存为纯文本文件 `token`，与 `config.json` 放在同一目录。请限制这两个文件的访问权限。
+
+| 平台 | 命令行默认配置路径 |
+| --- | --- |
+| macOS 和 Linux | `~/.config/cf-ddns/config.json` |
+| Windows | `%APPDATA%\cf-ddns\config.json` |
+
+在 Unix 上，将目录权限设为 `700`，两个文件的权限设为 `600`。如需使用其他配置文件，在 `sync`、`status` 或 `watch` 命令后加上 `--config <path>`。
+
+将以下内容保存为 `config.json`，并替换区域名、完整域名和网卡名。要同步 IPv4 地址，请将 `type` 改为 `A`。
 
 ```json
 {
   "zone": "example.com",
-  "api_token": "your-cloudflare-api-token",
+  "api_token_file": "token",
   "records": [
     {
-      "name": "device.example.com",
+      "name": "home.example.com",
       "type": "AAAA",
       "interface": "en0"
     }
@@ -37,71 +48,111 @@ cargo build --locked --release
 }
 ```
 
-3. 预演并完成首次同步（`status` 默认只核对本地缓存；加 `--remote` 可只读核验 Cloudflare 远端记录，不会写入 DNS）：
+### 3. 预演、写入并核验
+
+先将选中的地址与本地缓存比对，再查询 Cloudflare 上的现有记录。以下两条命令都不会修改 DNS。
 
 ```sh
 ./target/release/cf-ddns sync --dry-run
-./target/release/cf-ddns sync
-./target/release/cf-ddns status           # 仅比对本地缓存：[LOCAL MATCH; UNVERIFIED]
-./target/release/cf-ddns status --remote  # 只读核验远端：[REMOTE SYNCED]
+./target/release/cf-ddns status --remote
 ```
 
-### 同步与恢复
+对于尚未创建的记录，显示 `[REMOTE MISSING]` 属于正常情况。**示例配置会将 TTL 设为 120 秒并关闭代理，直接公开源站 IP**，即使原记录已启用 Cloudflare 代理也一样。要启用或保留代理，请在该条记录中设置 `"proxied": true`。
 
-- 同一个 Zone 内，按完整域名和类型识别记录。写入前先查 Cloudflare，查不到时创建，唯一匹配时更新，有多条时停止该条同步。要管理其中一条，可在该记录中填写 `"record_id": "实际记录 ID"`。指定 ID 后会校验 ID、名称和类型，目标丢失或不符时报错，不会创建替代记录。国际化域名使用 Punycode。
-- `sync --dry-run` 仅根据本机地址和缓存预演。缓存命中时不会主动发现远端手动修改，使用 `status --remote` 检查，使用 `sync --force` 修复。若未配置 `zone_id`，远端检查和强制刷新会重新查询 Zone。
-- 监控脚本使用 `status --remote --check`。全部匹配返回 0，查询失败或目标冲突返回 1，参数错误返回 2，记录缺失、配置或地址不匹配、无可用本地地址返回 3。查询失败优先。省略 `--check` 时差异仅显示在输出中。
-- `watch` 在网络事件、重试和强制刷新时重新读取配置、令牌和状态。Unix 修改配置后可立即发送 SIGHUP（Linux 服务使用 `systemctl reload cf-ddns`）。配置无效时保留上次有效配置，暂停写入并记录错误。失败后依次等待 5、15、45、120、300 秒，此后每 300 秒重试，恢复后停止计时。无可用地址时保留原 DNS，等待新的网络事件。
-- 每份配置使用独立的状态文件。写入进程使用相邻的 `.lock` 文件互斥，锁被占用时 `sync` 报错，`watch` 稍后重试。请保留锁文件，并确保配置、令牌、日志和状态使用不同路径。
+确认设置无误后，写入 DNS 记录并通过 Cloudflare API 核验结果。
 
-<details>
-<summary>完整配置项与 CLI 参数</summary>
+```sh
+./target/release/cf-ddns sync
+./target/release/cf-ddns status --remote --check
+```
 
-完整示例见 [config.example.json](config.example.json)。
+每条记录都应显示 `[REMOTE SYNCED]`。如果看到 `[NO ELIGIBLE IP]` 或 `SKIP`，请运行 `interfaces`，检查网卡名、地址类型和地址标记。跳过的记录会保留原有 DNS 值。
 
-- `zone` / `zone_id`：主域名或 Cloudflare Zone ID（填写 `zone_id` 可跳过首次区域查询）。
-- `api_token` / `api_token_file`：内联 Token 或令牌文件路径（支持 `~/`）；环境变量 `CF_DDNS_API_TOKEN` 优先。
-- `state_file` / `log_file`：可选路径（默认在 `config.json` 同目录写 `state.json`，日志输出到 stderr；`--log-file` 优先于 `log_file`）。
-- `debounce_ms`：事件去抖合并窗口，单位毫秒（默认 `2000`，持续突发时总等待上限 `max(10s, debounce_ms)`）。
-- `curl_path` / `curl_extra_args`：自定义 `curl` 路径或附加参数（如 `["--noproxy", "*"]`）。默认忽略用户的 curl 配置文件，只使用可信程序和参数，避免启用跟踪文件。
-- `records[]`：`name`、可选 `record_id`、`type`（`"AAAA"` 或 `"A"`，默认 `"AAAA"`）、`interface`、`ttl`（默认 `120`，`1` 为自动）、`proxied`（默认 `false`）、`exclude_temporary`（默认 `true`）、`prefer_eui64`（默认 `false`）、`comment`（省略时保留远端已有备注）。
+## 持续同步
 
-常用命令：`interfaces`、`sync [--dry-run] [--force]`、`status [--remote [--check]]`、`watch [--log-file <path>]`（均支持 `-c|--config <path>`）。
+可以在前台运行 `./target/release/cf-ddns watch`，也可以按以下步骤安装后台服务。`watch` 启动时同步一次，随后等待网络事件。
 
-</details>
+### macOS · LaunchAgent
 
-## 配置开机自启
-
-### macOS（LaunchAgent，无需 `sudo`）
+以当前登录用户的身份运行，无需 `sudo`。LaunchAgent 使用与命令行相同的默认配置路径。
 
 ```sh
 ./deploy/macos/install.sh
-launchctl kill SIGHUP "gui/$(id -u)/local.cf-ddns"   # 手动强制刷新
-./deploy/macos/uninstall.sh                          # 卸载（保留配置）
+tail -n 20 ~/Library/Logs/cf-ddns/stderr.log
 ```
 
-### Linux（systemd）
+### Linux · systemd
 
-先将配置放到 `/etc/cf-ddns/config.json`（`chmod 600`）并设置 `"state_file": "/var/lib/cf-ddns/state.json"`，再执行安装：
+以 root 身份创建 `/etc/cf-ddns` 目录，将 `config.json` 和 `token` 复制到该目录，并将两个文件的权限设为 `600`。在 `/etc/cf-ddns/config.json` 顶层设置 `"state_file": "/var/lib/cf-ddns/state.json"`。
 
 ```sh
 sudo ./deploy/linux/install.sh
-sudo systemctl reload cf-ddns
-sudo ./deploy/linux/uninstall.sh
+sudo journalctl -u cf-ddns -n 20 --no-pager
 ```
 
-### Windows（任务计划程序，`SYSTEM`）
+### Windows · 计划任务
 
-使用专用安装目录。安装脚本将目录、程序、配置和使用的令牌、日志、状态文件权限限制为 SYSTEM 与 Administrators。建议将令牌和状态放在该目录内。外部文件及其父目录需要事先限制权限，安装脚本会拒绝不安全路径。修改文件路径后重新运行安装脚本。
-
-先将配置放到 `C:\ProgramData\cf-ddns\config.json` 并使用绝对路径（勿用 `~/`），再以管理员 PowerShell 执行：
+以管理员身份打开 PowerShell。将 `config.json` 和 `token` 放在专用的 `%ProgramData%\cf-ddns` 目录中，并限制目录的访问权限。安装脚本会将所管理文件的访问权限限定为 SYSTEM 和 Administrators，并以 SYSTEM 身份启动计划任务。
 
 ```powershell
 .\deploy\windows\Install-CfDdns.ps1
-.\deploy\windows\Uninstall-CfDdns.ps1
+Get-Content "$env:ProgramData\cf-ddns\cf-ddns.log" -Tail 20
 ```
 
-各平台升级只需重新 `cargo build --locked --release` 后再次执行对应安装脚本即可。
+可使用相对路径或本地磁盘上的绝对路径。安装脚本不接受链接或以 `~/` 开头的路径。如果令牌文件或状态文件位于安装目录之外，请事先限制这些文件及其父目录的访问权限。
+
+**修改已安装服务的文件路径前**，先在管理员 PowerShell 中运行 `Stop-ScheduledTask -TaskName cf-ddns`。修改配置中的路径后，重新运行安装脚本，脚本会先检查权限，再启动任务。
+
+## 状态检查与故障恢复
+
+检查 Linux 或 Windows 后台服务时，请以 root 或管理员身份运行命令，并用 `--config` 指定服务实际使用的配置文件。
+
+| 命令 | 行为 |
+| --- | --- |
+| `status` | 仅比对本地缓存。`[LOCAL MATCH; UNVERIFIED]` 表示本地匹配，尚未查询 Cloudflare。 |
+| `status --remote` | 只读查询 Cloudflare，可用于检查远端记录是否被手动修改。 |
+| `status --remote --check` | 全部匹配时返回 `0`。记录不一致、记录缺失或本机没有可用地址时返回 `3`。运行错误（`1`）和参数错误（`2`）优先。 |
+| `sync --force` | 对有可用地址的记录跳过缓存判断，即使远端已匹配也会强制写入。 |
+
+普通同步会跳过与本地缓存匹配的记录。写入前，`cf-ddns` 会按完整域名和记录类型查询 Cloudflare。没有匹配项时创建记录，只有一条匹配时更新该记录。若匹配多条，需用 `record_id` 指定要管理的那一条。指定的 ID 不存在，或记录名称、类型不符时，程序会报错，不会创建替代记录。
+
+每当收到网络事件、执行重试或强制刷新时，`watch` 都会重新读取配置、令牌和状态。重新加载失败时，程序会暂停写入。同步失败后，程序依次等待 5、15、45 和 120 秒再重试，之后每 300 秒重试一次，直到恢复。
+
+在 Unix 上，发送 `SIGHUP` 可立即重新加载配置并强制写入。
+
+- macOS 上运行 `launchctl kill SIGHUP "gui/$(id -u)/local.cf-ddns"`。
+- Linux 上运行 `sudo systemctl reload cf-ddns`。
+
+## 配置参考
+
+更多选项见 [config.example.json](config.example.json)。每份配置对应一个 Cloudflare 区域，同一域名和记录类型的组合只能配置一次。要同时同步 IPv4 和 IPv6，请为同一域名分别添加 `A` 和 `AAAA` 记录。国际化域名请使用 Punycode。
+
+| 记录选项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `type` | `AAAA` | 默认使用 IPv6，设为 `A` 时使用 IPv4。 |
+| `ttl` | `120` | 单位为秒，设为 `1` 表示自动。 |
+| `proxied` | `false` | 设为 `true` 时启用 Cloudflare 代理，TTL 强制设为自动。 |
+| `comment` | 省略 | 省略时保留远端已有备注。 |
+| `exclude_temporary` | `true` | 跳过临时地址。 |
+| `prefer_eui64` | `false` | 设为 `true` 时，优先选择 EUI-64 地址，其次是标记为 `secured` 的地址。永久地址始终优先。 |
+
+- **令牌**优先从环境变量 `CF_DDNS_API_TOKEN` 读取，其次是 `api_token`，最后是 `api_token_file`。如果从模板复制配置并打算使用令牌文件，请先删除模板中的 `api_token` 占位字段。
+- **文件路径**可以是绝对路径。JSON 中的令牌、状态和日志文件若使用相对路径，则以配置文件所在目录为基准。每份配置应使用独立的 `state_file`，默认为 `state.json`。各文件路径不能重复。请保留状态文件旁的 `.lock` 文件。其他进程持有锁时，`sync` 会报错，`watch` 会稍后重试。
+- **日志**默认由 `watch` 写入标准错误输出，可用 `log_file` 指定日志文件。命令行选项 `--log-file <path>` 优先。
+- **网络事件**会在短时间内合并处理。`debounce_ms` 控制等待时间，默认为 `2000` 毫秒。
+- **HTTP 请求**使用 `curl_path` 指定的程序，可通过 `curl_extra_args` 传入额外参数。`cf-ddns` 不加载用户的 curl 配置文件。请使用可信的可执行文件，避免跟踪包含令牌的请求。
+
+## 升级与卸载
+
+升级时，运行 `cargo build --locked --release` 重新构建，再运行对应平台的安装脚本。
+
+卸载脚本会移除后台服务和可执行文件，保留配置、令牌、状态和 DNS 记录。
+
+| 平台 | 卸载命令 |
+| --- | --- |
+| macOS | `./deploy/macos/uninstall.sh` |
+| Linux | `sudo ./deploy/linux/uninstall.sh` |
+| Windows（管理员 PowerShell） | `.\deploy\windows\Uninstall-CfDdns.ps1` |
 
 ## 许可证
 
