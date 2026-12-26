@@ -10,6 +10,7 @@ use std::thread;
 
 // Verified against macOS SDK <netinet6/in6_var.h> & <net/route.h>
 const SIOCGIFAFLAG_IN6: libc::c_ulong = 0xc120_6949;
+const SIOCGIFALIFETIME_IN6: libc::c_ulong = 0xc120_6951;
 const IN6_IFF_ANYCAST: i32 = 0x0001;
 const IN6_IFF_TENTATIVE: i32 = 0x0002;
 const IN6_IFF_DUPLICATED: i32 = 0x0004;
@@ -73,6 +74,7 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
     }
 
     let ioctl_sock = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+    let now = unsafe { libc::time(ptr::null_mut()) } as i64;
     let mut results = Vec::new();
     let mut cur = head;
 
@@ -101,6 +103,8 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
                     is_permanent: false,
                     is_eui64: false,
                     is_dynamic: false,
+                    preferred_lifetime: None,
+                    created_at: None,
                 });
             } else if family == libc::AF_INET6 {
                 let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
@@ -115,8 +119,10 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
                     cur = ifa.ifa_next;
                     continue;
                 };
+                let preferred_lifetime = query_in6_preferred_lifetime(ioctl_sock, &name, sin6, now);
                 let is_temporary = (flags & IN6_IFF_TEMPORARY) != 0;
-                let is_deprecated = (flags & IN6_IFF_DEPRECATED) != 0;
+                let is_deprecated =
+                    (flags & IN6_IFF_DEPRECATED) != 0 || preferred_lifetime == Some(0);
                 let is_tentative = (flags & IN6_IFF_TENTATIVE) != 0;
                 let is_duplicated = (flags & IN6_IFF_DUPLICATED) != 0;
                 let is_detached = (flags & IN6_IFF_DETACHED) != 0;
@@ -139,6 +145,8 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
                     is_permanent,
                     is_eui64: looks_like_eui64(ip),
                     is_dynamic,
+                    preferred_lifetime,
+                    created_at: None,
                 });
             }
         }
@@ -179,6 +187,49 @@ fn query_in6_flags(sock: i32, iface: &str, sin6: &libc::sockaddr_in6) -> Option<
         req.ifr_ifru[2],
         req.ifr_ifru[3],
     ]))
+}
+
+fn query_in6_preferred_lifetime(
+    sock: i32,
+    iface: &str,
+    sin6: &libc::sockaddr_in6,
+    now: i64,
+) -> Option<u32> {
+    let name_bytes = iface.as_bytes();
+    if name_bytes.len() >= 16 {
+        return None;
+    }
+    let mut req = In6Ifreq {
+        ifr_name: [0u8; 16],
+        ifr_ifru: [0u8; 272],
+    };
+    req.ifr_name[..name_bytes.len()].copy_from_slice(name_bytes);
+    let sa_size = std::mem::size_of::<libc::sockaddr_in6>();
+    unsafe {
+        ptr::copy_nonoverlapping(
+            sin6 as *const libc::sockaddr_in6 as *const u8,
+            req.ifr_ifru.as_mut_ptr(),
+            sa_size,
+        );
+        if libc::ioctl(sock, SIOCGIFALIFETIME_IN6, &mut req) != 0 {
+            return None;
+        }
+    }
+    // struct in6_addrlifetime: ia6t_expire (0..8), ia6t_preferred (8..16), vltime (16..20), pltime (20..24).
+    let preferred_exp = i64::from_ne_bytes([
+        req.ifr_ifru[8],
+        req.ifr_ifru[9],
+        req.ifr_ifru[10],
+        req.ifr_ifru[11],
+        req.ifr_ifru[12],
+        req.ifr_ifru[13],
+        req.ifr_ifru[14],
+        req.ifr_ifru[15],
+    ]);
+    if preferred_exp == 0 {
+        return Some(u32::MAX);
+    }
+    Some((preferred_exp - now).clamp(0, u32::MAX as i64) as u32)
 }
 
 pub fn start_watcher(tx: Sender<WatchEvent>) -> Result<WatcherGuard, String> {

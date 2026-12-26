@@ -134,6 +134,8 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
                     is_permanent,
                     is_eui64: false,
                     is_dynamic,
+                    preferred_lifetime: Some(row.PreferredLifetime),
+                    created_at: None,
                 });
             } else if family == AF_INET6 {
                 let octets = row.Address.Ipv6.sin6_addr.u.Byte;
@@ -152,6 +154,8 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
                     is_permanent,
                     is_eui64: is_link_origin && looks_like_eui64(ip),
                     is_dynamic,
+                    preferred_lifetime: Some(row.PreferredLifetime),
+                    created_at: None,
                 });
             }
         }

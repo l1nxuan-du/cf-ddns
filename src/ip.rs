@@ -1,4 +1,5 @@
 use crate::config::{RecordConfig, RecordType};
+use std::cmp::Reverse;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +16,10 @@ pub struct InterfaceAddr {
     pub is_permanent: bool,
     pub is_eui64: bool,
     pub is_dynamic: bool,
+    /// Remaining preferred lifetime in seconds (`u32::MAX` = infinite), if provided by the OS.
+    pub preferred_lifetime: Option<u32>,
+    /// Monotonic OS creation timestamp (e.g. Linux `IFA_CACHEINFO.cstamp`), if available.
+    pub created_at: Option<u32>,
 }
 
 impl InterfaceAddr {
@@ -110,7 +115,7 @@ pub fn interface_matches(actual: &str, expected: &str) -> bool {
 }
 
 pub fn select_address(addrs: &[InterfaceAddr], rec: &RecordConfig) -> Option<IpAddr> {
-    let mut candidates: Vec<(u8, IpAddr)> = addrs
+    let mut candidates: Vec<_> = addrs
         .iter()
         .filter(|a| interface_matches(&a.interface, &rec.interface))
         .filter(|a| match (rec.record_type, a.ip) {
@@ -146,12 +151,17 @@ pub fn select_address(addrs: &[InterfaceAddr], rec: &RecordConfig) -> Option<IpA
             } else {
                 3
             };
-            (tier, a.ip)
+            (
+                tier,
+                Reverse(a.created_at),
+                Reverse(a.preferred_lifetime),
+                a.ip,
+            )
         })
         .collect();
 
     candidates.sort();
-    candidates.first().map(|(_, ip)| *ip)
+    candidates.first().map(|(_, _, _, ip)| *ip)
 }
 
 #[cfg(test)]
@@ -174,6 +184,8 @@ mod tests {
             is_permanent: false,
             is_eui64: looks_like_eui64(ip),
             is_dynamic: false,
+            preferred_lifetime: None,
+            created_at: None,
         }
     }
 
@@ -227,6 +239,35 @@ mod tests {
         assert_eq!(
             select_address(&[dep, tent, good.clone()], &mk_rec("en0")),
             Some(good.ip)
+        );
+    }
+
+    #[test]
+    fn prefers_newer_prefix_when_multiple_non_deprecated_coexist() {
+        let mut old_linux = mk_v6("ens18", "240e:33e:213:6801:be24:11ff:feea:d374");
+        old_linux.is_dynamic = true;
+        old_linux.preferred_lifetime = Some(93_000);
+        old_linux.created_at = Some(1_000);
+        let mut new_linux = mk_v6("ens18", "240e:33e:263:d002:be24:11ff:feea:d374");
+        new_linux.is_dynamic = true;
+        new_linux.preferred_lifetime = Some(7_200);
+        new_linux.created_at = Some(2_000);
+        let mut rec = mk_rec("ens18");
+        rec.prefer_eui64 = true;
+        assert_eq!(
+            select_address(&[old_linux, new_linux.clone()], &rec),
+            Some(new_linux.ip)
+        );
+
+        let mut old_lt = mk_v6("en0", "240e:33e:213:6801:800:6d77:9fc8:f3f5");
+        old_lt.is_secured = true;
+        old_lt.preferred_lifetime = Some(89_000);
+        let mut new_lt = mk_v6("en0", "240e:33e:263:d002:800:6d77:9fc8:f3f5");
+        new_lt.is_secured = true;
+        new_lt.preferred_lifetime = Some(93_600);
+        assert_eq!(
+            select_address(&[old_lt, new_lt.clone()], &mk_rec("en0")),
+            Some(new_lt.ip)
         );
     }
 

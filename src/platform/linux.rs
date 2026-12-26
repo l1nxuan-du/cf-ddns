@@ -27,6 +27,7 @@ const NLMSG_ERROR: u16 = 2;
 
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
+const IFA_CACHEINFO: u16 = 6;
 const IFA_FLAGS: u16 = 8;
 
 const IFA_F_TEMPORARY: u32 = 0x01;
@@ -221,6 +222,8 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
                 let mut flags: u32 = ifa.ifa_flags as u32;
                 let mut addr_local: Option<&[u8]> = None;
                 let mut addr_peer: Option<&[u8]> = None;
+                let mut preferred_lifetime: Option<u32> = None;
+                let mut created_at: Option<u32> = None;
 
                 while rta_off + mem::size_of::<RtAttr>() <= msg_end {
                     let rta =
@@ -234,6 +237,12 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
                     match rta.rta_type {
                         IFA_LOCAL => addr_local = Some(val),
                         IFA_ADDRESS => addr_peer = Some(val),
+                        IFA_CACHEINFO if val.len() >= 16 => {
+                            preferred_lifetime =
+                                Some(u32::from_ne_bytes([val[0], val[1], val[2], val[3]]));
+                            created_at =
+                                Some(u32::from_ne_bytes([val[8], val[9], val[10], val[11]]));
+                        }
                         IFA_FLAGS if val.len() >= 4 => {
                             flags = u32::from_ne_bytes([val[0], val[1], val[2], val[3]]);
                         }
@@ -260,6 +269,8 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
                             is_permanent: (flags & IFA_F_PERMANENT) != 0,
                             is_eui64: false,
                             is_dynamic: (flags & IFA_F_PERMANENT) == 0,
+                            preferred_lifetime,
+                            created_at,
                         });
                     } else if family == libc::AF_INET6 && bytes.len() == 16 {
                         let mut octets = [0u8; 16];
@@ -269,7 +280,8 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
                             interface: iface,
                             ip: IpAddr::V6(ip),
                             is_temporary: (flags & IFA_F_TEMPORARY) != 0,
-                            is_deprecated: (flags & IFA_F_DEPRECATED) != 0,
+                            is_deprecated: (flags & IFA_F_DEPRECATED) != 0
+                                || preferred_lifetime == Some(0),
                             is_tentative: (flags & IFA_F_TENTATIVE) != 0,
                             is_duplicated: (flags & IFA_F_DADFAILED) != 0,
                             is_detached: false,
@@ -278,6 +290,8 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
                             is_permanent: (flags & IFA_F_PERMANENT) != 0,
                             is_eui64: looks_like_eui64(ip),
                             is_dynamic: (flags & IFA_F_PERMANENT) == 0,
+                            preferred_lifetime,
+                            created_at,
                         });
                     }
                 }
