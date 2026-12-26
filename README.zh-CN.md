@@ -4,7 +4,9 @@
 
 <p align="center"><a href="README.md">English</a></p>
 
-`cf-ddns` 直接监听操作系统网卡地址变化事件而非定时轮询，从物理网卡读取公网地址（免疫 TUN 代理与临时隐私 IPv6），仅在地址实际变更时调用系统 `curl` 更新 Cloudflare（约 1 MB 私有内存、零监听端口）。
+`cf-ddns` 直接监听操作系统网卡地址变化事件而非定时轮询，按配置的网卡名读取地址（避开无关 TUN/代理接口），默认排除系统标记的临时 IPv6 地址（`exclude_temporary: true`，可关闭），并在首次发现、本机地址或记录配置（`ttl`、`proxied`、显式 `comment`）与本地缓存不一致、失败重试、`status --remote` 只读核验或手动强制刷新（`sync --force` / `SIGHUP` / `systemctl reload`）时调用系统 `curl`。零监听端口。
+
+> 资源说明：本机 macOS arm64 实测（`v0.1.0`，空闲 128 秒），父进程 RSS 约 944 KiB（`top` MEM 1648K）；以模拟 `curl` 执行强制刷新时，第 250、500 次采样 MEM 均为 1808K（2 线程）。该数据不含瞬态 `curl` 子进程，也不代表跨平台私有内存上限。
 
 适用于拥有公网 IPv6 或直接分配公网 IPv4 的设备（家宽 IPv6、VPS、路由器），不适用于纯 IPv4 NAT 后的内网主机。
 
@@ -35,12 +37,13 @@ cargo build --locked --release
 }
 ```
 
-3. 预演并完成首次同步（`status` 显示 `[IN SYNC]` 即成功）：
+3. 预演并完成首次同步（`status` 默认只核对本地缓存；加 `--remote` 可只读核验 Cloudflare 远端记录，不会写入 DNS）：
 
 ```sh
 ./target/release/cf-ddns sync --dry-run
 ./target/release/cf-ddns sync
-./target/release/cf-ddns status
+./target/release/cf-ddns status           # 仅比对本地缓存：[LOCAL MATCH; UNVERIFIED]
+./target/release/cf-ddns status --remote  # 只读核验远端：[REMOTE SYNCED]
 ```
 
 <details>
@@ -53,9 +56,9 @@ cargo build --locked --release
 - `state_file` / `log_file`：可选路径（默认在 `config.json` 同目录写 `state.json`，日志输出到 stderr；`--log-file` 优先于 `log_file`）。
 - `debounce_ms`：事件去抖合并窗口，单位毫秒（默认 `2000`，持续突发时总等待上限 `max(10s, debounce_ms)`）。
 - `curl_path` / `curl_extra_args`：自定义 `curl` 路径或附加参数（如 `["--noproxy", "*"]`）。
-- `records[]`：`name`、`type`（`"AAAA"` 或 `"A"`，默认 `"AAAA"`）、`interface`、`ttl`（默认 `120`，`1` 为自动）、`proxied`（默认 `false`）、`exclude_temporary`（默认 `true`）、`prefer_eui64`（默认 `false`）、`comment`。
+- `records[]`：`name`、`type`（`"AAAA"` 或 `"A"`，默认 `"AAAA"`）、`interface`、`ttl`（默认 `120`，`1` 为自动）、`proxied`（默认 `false`）、`exclude_temporary`（默认 `true`）、`prefer_eui64`（默认 `false`）、`comment`（省略时保留远端已有备注）。
 
-常用命令：`interfaces`、`sync [--dry-run] [--force]`、`status`、`watch [--log-file <path>]`（均支持 `-c|--config <path>`）。
+常用命令：`interfaces`、`sync [--dry-run] [--force]`、`status [--remote]`、`watch [--log-file <path>]`（均支持 `-c|--config <path>`）。
 
 </details>
 

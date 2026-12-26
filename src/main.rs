@@ -19,14 +19,15 @@ fn print_usage() {
 USAGE:
   cf-ddns watch  [-c|--config <path>] [--log-file <path>]
   cf-ddns sync   [-c|--config <path>] [--dry-run] [--force]
-  cf-ddns status [-c|--config <path>]
+  cf-ddns status [-c|--config <path>] [--remote]
   cf-ddns interfaces
 
 OPTIONS:
   -c, --config <path>   Path to JSON config (default: {})
   --log-file <path>     Append logs to file instead of stderr (for watch)
   --dry-run             Detect IPs and print planned updates without calling Cloudflare
-  --force               Force update even if IP matches local state cache
+  --force               Force update even if IP and config match local state cache
+  --remote              Read-only verify current DNS records on Cloudflare (for status)
   -h, --help            Show this help message",
         env!("CARGO_PKG_VERSION"),
         default_config_path().display()
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
     let mut log_file: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut force = false;
+    let mut remote = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -67,6 +69,7 @@ fn main() -> ExitCode {
             }
             "--dry-run" => dry_run = true,
             "--force" => force = true,
+            "--remote" => remote = true,
             "-h" | "--help" => {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -82,6 +85,10 @@ fn main() -> ExitCode {
 
     if cmd != "sync" && (dry_run || force) {
         eprintln!("error: --dry-run and --force are only supported by `sync`");
+        return ExitCode::from(2);
+    }
+    if cmd != "status" && remote {
+        eprintln!("error: --remote is only supported by `status`");
         return ExitCode::from(2);
     }
     if cmd != "watch" && log_file.is_some() {
@@ -132,7 +139,7 @@ fn main() -> ExitCode {
                 Ok(())
             }
         }),
-        "status" => engine::run_status(&cfg, &cfg_path),
+        "status" => engine::run_status(&cfg, &cfg_path, remote),
         other => {
             eprintln!("error: unknown subcommand `{other}`");
             print_usage();

@@ -30,6 +30,8 @@ pub struct CfDnsRecord {
     pub content: String,
     pub ttl: u32,
     pub proxied: bool,
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,7 +250,7 @@ fn build_record_payload(rec: &RecordConfig, ip: IpAddr) -> String {
         "type": rec.record_type.as_str(),
         "name": rec.name,
         "content": ip.to_string(),
-        "ttl": rec.ttl,
+        "ttl": rec.effective_ttl(),
         "proxied": rec.proxied,
     });
     if let Some(ref c) = rec.comment {

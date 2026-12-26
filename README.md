@@ -4,7 +4,9 @@
 
 <p align="center"><a href="README.zh-CN.md">简体中文</a></p>
 
-`cf-ddns` listens to OS network address events instead of polling, reads IPs directly from your physical network interface (immune to TUN proxies and temporary privacy IPv6), and calls system `curl` only when an address actually changes (~1 MB private memory, zero listening ports).
+`cf-ddns` listens to OS network address events instead of polling, reads addresses directly from the configured network interface (avoiding unrelated TUN/proxy interfaces), excludes OS-marked temporary IPv6 addresses by default (`exclude_temporary: true`, configurable), and invokes system `curl` on initial discovery, when the selected IP or record settings (`ttl`, `proxied`, explicit `comment`) differ from the local state cache, on transient-failure retries, on `status --remote`, or on forced refresh (`sync --force` / `SIGHUP` / `systemctl reload`). Zero listening ports.
+
+> Observed footprint note: on macOS arm64 (`v0.1.0`, idle 128s), parent daemon RSS was ~944 KiB (`top` MEM 1648K); with a stub `curl`, MEM was 1808K at forced refreshes 250 and 500 (2 threads). Transient `curl` subprocesses are excluded. Cross-platform private memory is not guaranteed to stay under a fixed threshold.
 
 It is built for devices with a global IPv6 address or a direct public IPv4 address (VPS/router), not LAN hosts behind IPv4-only NAT.
 
@@ -35,12 +37,13 @@ cargo build --locked --release
 }
 ```
 
-3. Verify and run the first sync (`status` should report `[IN SYNC]`):
+3. Verify and run the first sync (`status` checks local cache only; pass `--remote` for a read-only Cloudflare check without writing DNS):
 
 ```sh
 ./target/release/cf-ddns sync --dry-run
 ./target/release/cf-ddns sync
-./target/release/cf-ddns status
+./target/release/cf-ddns status           # local cache only: [LOCAL MATCH; UNVERIFIED]
+./target/release/cf-ddns status --remote  # read-only API check: [REMOTE SYNCED]
 ```
 
 <details>
@@ -53,9 +56,9 @@ See [config.example.json](config.example.json) for a full template.
 - `state_file` / `log_file`: optional paths (default: `state.json` next to `config.json`, logs to stderr; `--log-file` overrides `log_file`).
 - `debounce_ms`: event coalescing window in ms (default `2000`; continuous bursts capped at `max(10s, debounce_ms)`).
 - `curl_path` / `curl_extra_args`: custom `curl` path or extra args (e.g. `["--noproxy", "*"]`).
-- `records[]`: `name`, `type` (`"AAAA"` or `"A"`, default `"AAAA"`), `interface`, `ttl` (default `120`; `1` = Auto), `proxied` (default `false`), `exclude_temporary` (default `true`), `prefer_eui64` (default `false`), `comment`.
+- `records[]`: `name`, `type` (`"AAAA"` or `"A"`, default `"AAAA"`), `interface`, `ttl` (default `120`; `1` = Auto), `proxied` (default `false`), `exclude_temporary` (default `true`), `prefer_eui64` (default `false`), `comment` (when omitted, existing remote comments are preserved).
 
-CLI commands: `interfaces`, `sync [--dry-run] [--force]`, `status`, `watch [--log-file <path>]` (all accept `-c|--config <path>`).
+CLI commands: `interfaces`, `sync [--dry-run] [--force]`, `status [--remote]`, `watch [--log-file <path>]` (all accept `-c|--config <path>`).
 
 </details>
 

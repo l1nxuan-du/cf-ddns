@@ -1,6 +1,6 @@
-use crate::cloudflare::CloudflareClient;
+use crate::cloudflare::{CfDnsRecord, CloudflareClient};
 use crate::config::{Config, RecordConfig, RecordState, State};
-use crate::ip::select_address;
+use crate::ip::{select_address, InterfaceAddr};
 use crate::platform::{list_addresses, start_watcher, WatchEvent};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -198,27 +198,94 @@ pub fn run_watch(cfg: &Config, config_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_status(cfg: &Config, config_path: &Path) -> Result<(), String> {
+pub fn run_status(cfg: &Config, config_path: &Path, remote: bool) -> Result<(), String> {
     let state_path = cfg.resolve_state_path(config_path);
     let state = State::load(&state_path);
     let addrs = list_addresses()?;
+    let client = if remote {
+        let token = cfg.resolve_api_token(config_path)?;
+        Some(CloudflareClient::new(
+            token,
+            cfg.curl_bin().to_string(),
+            cfg.curl_extra_args.clone(),
+        ))
+    } else {
+        None
+    };
 
-    println!("Config: {}", config_path.display());
-    println!("State:  {}", state_path.display());
-    if let Some(ref zid) = cfg
+    let mut out = String::new();
+    let errors = format_status(
+        cfg,
+        config_path,
+        &state_path,
+        &state,
+        &addrs,
+        client.as_ref(),
+        &mut out,
+    );
+    print!("{out}");
+    if errors > 0 {
+        return Err(format!("{errors} record(s) failed remote verification"));
+    }
+    Ok(())
+}
+
+fn format_status(
+    cfg: &Config,
+    config_path: &Path,
+    state_path: &Path,
+    state: &State,
+    addrs: &[InterfaceAddr],
+    remote_client: Option<&CloudflareClient>,
+    out: &mut String,
+) -> usize {
+    use std::fmt::Write as _;
+
+    let _ = writeln!(out, "Config: {}", config_path.display());
+    let _ = writeln!(out, "State:  {}", state_path.display());
+    if remote_client.is_some() {
+        let _ = writeln!(
+            out,
+            "Mode:   remote read-only check (Cloudflare API; no DNS writes)"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Mode:   local cache only (remote NOT verified; use --remote to query Cloudflare)"
+        );
+    }
+
+    let cached_zone_id = cfg
         .zone_id
         .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
-        .or(state.zone_id.clone())
-    {
-        println!("ZoneID: {zid}");
-    }
-    println!();
+        .or_else(|| {
+            state
+                .zone_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
 
+    let mut remote_zone_id: Option<Result<String, String>> = None;
+    if let Some(cf) = remote_client {
+        let resolved = resolve_zone_id_readonly(cfg, state, cf);
+        if let Ok(ref zid) = resolved {
+            let _ = writeln!(out, "ZoneID: {zid}");
+        }
+        remote_zone_id = Some(resolved);
+    } else if let Some(ref zid) = cached_zone_id {
+        let _ = writeln!(out, "ZoneID: {zid}");
+    }
+    let _ = writeln!(out);
+
+    let mut errors = 0usize;
     for rec in &cfg.records {
         let key = rec.state_key();
-        let current = select_address(&addrs, rec);
+        let current = select_address(addrs, rec);
         let cached = state.records.get(&key);
         let current_str = current
             .map(|ip| ip.to_string())
@@ -226,23 +293,98 @@ pub fn run_status(cfg: &Config, config_path: &Path) -> Result<(), String> {
         let cached_str = cached
             .map(|s| s.last_ip.as_str())
             .unwrap_or("<never synced>");
-        let status = match (current, cached) {
-            (Some(ip), Some(c)) if c.last_ip == ip.to_string() => "IN SYNC",
-            (Some(_), _) => "PENDING UPDATE",
-            (None, _) => "NO ELIGIBLE IP",
-        };
-        println!(
-            "{:<28} {:<4} iface={:<10} current={:<40} synced={:<40} [{}]",
-            rec.name,
-            rec.record_type.as_str(),
-            rec.interface,
-            current_str,
-            cached_str,
-            status
-        );
+
+        if let Some(cf) = remote_client {
+            let zid = match remote_zone_id
+                .as_ref()
+                .expect("set when remote_client is Some")
+            {
+                Ok(z) => z.as_str(),
+                Err(e) => {
+                    errors += 1;
+                    let _ = writeln!(
+                        out,
+                        "{:<28} {:<4} iface={:<10} current={:<40} remote=<error> [REMOTE ERROR] {e}",
+                        rec.name,
+                        rec.record_type.as_str(),
+                        rec.interface,
+                        current_str
+                    );
+                    continue;
+                }
+            };
+            match cf.find_record(zid, rec.record_type, &rec.name) {
+                Ok(Some(existing)) => {
+                    let status = match current {
+                        None => "NO ELIGIBLE IP",
+                        Some(ip) if remote_matches(&existing, &ip.to_string(), rec) => {
+                            "REMOTE SYNCED"
+                        }
+                        Some(_) => "REMOTE DRIFT",
+                    };
+                    let mut detail = format!("ttl={} proxied={}", existing.ttl, existing.proxied);
+                    if let Some(ref want) = rec.comment {
+                        let got = existing.comment.as_deref().unwrap_or("<none>");
+                        if existing.comment.as_deref() != Some(want.as_str()) {
+                            let _ = write!(detail, " comment={got} (want={want})");
+                        }
+                    }
+                    let _ = writeln!(
+                        out,
+                        "{:<28} {:<4} iface={:<10} current={:<40} remote={:<40} [{status}] {detail}",
+                        rec.name,
+                        rec.record_type.as_str(),
+                        rec.interface,
+                        current_str,
+                        existing.content
+                    );
+                }
+                Ok(None) => {
+                    let _ = writeln!(
+                        out,
+                        "{:<28} {:<4} iface={:<10} current={:<40} remote=<missing> [REMOTE MISSING]",
+                        rec.name,
+                        rec.record_type.as_str(),
+                        rec.interface,
+                        current_str
+                    );
+                }
+                Err(e) => {
+                    errors += 1;
+                    let _ = writeln!(
+                        out,
+                        "{:<28} {:<4} iface={:<10} current={:<40} remote=<error> [REMOTE ERROR] {e}",
+                        rec.name,
+                        rec.record_type.as_str(),
+                        rec.interface,
+                        current_str
+                    );
+                }
+            }
+        } else {
+            let status = match (current, cached) {
+                (Some(ip), Some(c)) if c.matches_record(&ip.to_string(), rec) => {
+                    "LOCAL MATCH; UNVERIFIED"
+                }
+                (Some(ip), Some(c)) if !c.record_id.is_empty() && c.last_ip == ip.to_string() => {
+                    "CONFIG CHANGED"
+                }
+                (Some(_), _) => "PENDING UPDATE",
+                (None, _) => "NO ELIGIBLE IP",
+            };
+            let _ = writeln!(
+                out,
+                "{:<28} {:<4} iface={:<10} current={:<40} cached={:<40} [{status}]",
+                rec.name,
+                rec.record_type.as_str(),
+                rec.interface,
+                current_str,
+                cached_str
+            );
+        }
     }
 
-    Ok(())
+    errors
 }
 
 fn sync_once(
@@ -253,21 +395,34 @@ fn sync_once(
     dry_run: bool,
     force: bool,
 ) -> SyncReport {
-    let mut report = SyncReport::default();
-
     let addrs = match list_addresses() {
         Ok(a) => a,
         Err(e) => {
             log(&format!("ERROR reading local interfaces: {e}"));
-            report.failed = cfg.records.len();
-            return report;
+            return SyncReport {
+                failed: cfg.records.len(),
+                ..SyncReport::default()
+            };
         }
     };
 
+    sync_with_addrs(cfg, &addrs, state, state_path, client, dry_run, force)
+}
+
+fn sync_with_addrs(
+    cfg: &Config,
+    addrs: &[InterfaceAddr],
+    state: &mut State,
+    state_path: &Path,
+    client: Option<&CloudflareClient>,
+    dry_run: bool,
+    force: bool,
+) -> SyncReport {
+    let mut report = SyncReport::default();
     let mut state_dirty = false;
 
     for rec in &cfg.records {
-        let Some(ip) = select_address(&addrs, rec) else {
+        let Some(ip) = select_address(addrs, rec) else {
             report.skipped_no_ip += 1;
             log(&format!(
                 "SKIP {} ({}) on {}: no eligible global address (keeping existing DNS record)",
@@ -282,36 +437,31 @@ fn sync_once(
         let key = rec.state_key();
         let cached = state.records.get(&key).cloned();
 
-        if !force {
-            if let Some(ref c) = cached {
-                if !c.record_id.is_empty() && c.last_ip == ip_str {
-                    report.unchanged += 1;
-                    if dry_run {
-                        log(&format!(
-                            "DRY-RUN UNCHANGED {} ({}) on {}: {}",
-                            rec.name,
-                            rec.record_type.as_str(),
-                            rec.interface,
-                            ip_str
-                        ));
-                    }
-                    continue;
-                }
+        if !force
+            && cached
+                .as_ref()
+                .is_some_and(|c| c.matches_record(&ip_str, rec))
+        {
+            report.unchanged += 1;
+            if dry_run {
+                log(&format!(
+                    "DRY-RUN UNCHANGED {} ({}) on {}: {}",
+                    rec.name,
+                    rec.record_type.as_str(),
+                    rec.interface,
+                    ip_str
+                ));
             }
+            continue;
         }
 
         if dry_run {
-            let prev = cached
-                .as_ref()
-                .map(|c| c.last_ip.as_str())
-                .unwrap_or("<none>");
+            let reason = describe_change(cached.as_ref(), &ip_str, rec);
             log(&format!(
-                "DRY-RUN {} ({}) on {}: {} -> {}",
+                "DRY-RUN {} ({}) on {}: {reason}",
                 rec.name,
                 rec.record_type.as_str(),
-                rec.interface,
-                prev,
-                ip_str
+                rec.interface
             ));
             report.updated += 1;
             continue;
@@ -340,6 +490,9 @@ fn sync_once(
                     RecordState {
                         record_id,
                         last_ip: ip_str.clone(),
+                        last_ttl: Some(rec.effective_ttl()),
+                        last_proxied: Some(rec.proxied),
+                        last_comment: rec.comment.clone(),
                         updated_at_unix: now,
                     },
                 );
@@ -383,6 +536,81 @@ fn sync_once(
     }
 
     report
+}
+
+fn describe_change(cached: Option<&RecordState>, ip_str: &str, rec: &RecordConfig) -> String {
+    let Some(c) = cached else {
+        return format!("<none> -> {ip_str}");
+    };
+    let mut parts = Vec::new();
+    if c.last_ip != ip_str {
+        parts.push(format!("{} -> {ip_str}", c.last_ip));
+    }
+    if c.last_ttl != Some(rec.effective_ttl()) {
+        parts.push(format!(
+            "ttl={} -> {}",
+            fmt_opt_u32(c.last_ttl),
+            rec.effective_ttl()
+        ));
+    }
+    if c.last_proxied != Some(rec.proxied) {
+        parts.push(format!(
+            "proxied={} -> {}",
+            fmt_opt_bool(c.last_proxied),
+            rec.proxied
+        ));
+    }
+    if rec.comment.is_some() && c.last_comment.as_deref() != rec.comment.as_deref() {
+        parts.push("comment changed".into());
+    }
+    if parts.is_empty() {
+        format!("{ip_str} (forced)")
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn fmt_opt_u32(v: Option<u32>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_else(|| "<unset>".into())
+}
+
+fn fmt_opt_bool(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "<unset>",
+    }
+}
+
+fn remote_matches(existing: &CfDnsRecord, ip_str: &str, rec: &RecordConfig) -> bool {
+    existing.content == ip_str
+        && existing.ttl == rec.effective_ttl()
+        && existing.proxied == rec.proxied
+        && (rec.comment.is_none() || existing.comment.as_deref() == rec.comment.as_deref())
+}
+
+fn resolve_zone_id_readonly(
+    cfg: &Config,
+    state: &State,
+    cf: &CloudflareClient,
+) -> Result<String, String> {
+    if let Some(ref zid) = cfg.zone_id {
+        if !zid.trim().is_empty() {
+            return Ok(zid.trim().to_string());
+        }
+    }
+    let zone = cfg
+        .zone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing `zone` and `zone_id`".to_string())?;
+    if let (Some(ref cached_zone), Some(ref zid)) = (&state.zone_name, &state.zone_id) {
+        if !zid.trim().is_empty() && cached_zone.eq_ignore_ascii_case(zone) {
+            return Ok(zid.trim().to_string());
+        }
+    }
+    cf.resolve_zone_id(zone).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,11 +686,7 @@ fn upsert_record(
         .find_record(zone_id, rec.record_type, &rec.name)
         .map_err(|e| e.to_string())?
     {
-        if !force
-            && existing.content == ip.to_string()
-            && existing.ttl == rec.ttl
-            && existing.proxied == rec.proxied
-        {
+        if !force && remote_matches(&existing, &ip.to_string(), rec) {
             return Ok((existing.id, UpsertAction::UnchangedRemote));
         }
         let updated = cf
@@ -520,4 +744,452 @@ fn unix_to_utc(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     let year = y + if m <= 2 { 1 } else { 0 };
     (year, m, d, hh, mm, ss)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::config::RecordType;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::net::{IpAddr, Ipv6Addr};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::str::FromStr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cf-ddns-engine-test-{}-{}-{seq}",
+            std::process::id(),
+            name
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_mock_curl(dir: &Path, script: &str) -> (PathBuf, PathBuf) {
+        let log_path = dir.join("curl.log");
+        let curl_path = dir.join("mock-curl.sh");
+        let body = format!(
+            "#!/bin/sh\nset -eu\nLOG='{}'\n{script}\n",
+            log_path.display()
+        );
+        fs::write(&curl_path, body).unwrap();
+        let mut perms = fs::metadata(&curl_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&curl_path, perms).unwrap();
+        (curl_path, log_path)
+    }
+
+    fn sample_addr(ip_str: &str) -> Vec<InterfaceAddr> {
+        vec![InterfaceAddr {
+            interface: "en0".into(),
+            ip: IpAddr::V6(Ipv6Addr::from_str(ip_str).unwrap()),
+            is_temporary: false,
+            is_deprecated: false,
+            is_tentative: false,
+            is_duplicated: false,
+            is_detached: false,
+            is_anycast: false,
+            is_secured: true,
+            is_permanent: false,
+            is_eui64: false,
+            is_dynamic: true,
+            preferred_lifetime: Some(3600),
+            created_at: Some(100),
+        }]
+    }
+
+    fn sample_cfg(rec: RecordConfig, curl_path: &Path) -> Config {
+        Config {
+            zone: Some("example.com".into()),
+            zone_id: Some("zone123".into()),
+            api_token: Some("test-token".into()),
+            api_token_file: None,
+            state_file: None,
+            log_file: None,
+            debounce_ms: 2000,
+            curl_path: Some(curl_path.to_string_lossy().into_owned()),
+            curl_extra_args: vec![],
+            records: vec![rec],
+        }
+    }
+
+    fn sample_rec(ttl: u32, proxied: bool, comment: Option<&str>) -> RecordConfig {
+        RecordConfig {
+            name: "dev.example.com".into(),
+            record_type: RecordType::Aaaa,
+            interface: "en0".into(),
+            ttl,
+            proxied,
+            exclude_temporary: true,
+            prefer_eui64: false,
+            comment: comment.map(String::from),
+        }
+    }
+
+    fn mock_client(curl_path: &Path) -> CloudflareClient {
+        CloudflareClient::new(
+            "test-token".into(),
+            curl_path.to_string_lossy().into_owned(),
+            vec![],
+        )
+    }
+
+    #[test]
+    fn sync_detects_ttl_proxied_comment_and_legacy_cache_changes() {
+        let dir = temp_dir("config-changes");
+        let state_path = dir.join("state.json");
+        let ip = "2001:db8::42";
+        let addrs = sample_addr(ip);
+        let (curl_path, log_path) = write_mock_curl(
+            &dir,
+            r#"
+method=""
+data=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -X) method="$2"; shift 2 ;;
+    --data-raw) data="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cat >/dev/null
+printf '%s %s\n' "$method" "$data" >> "$LOG"
+if [ "$method" = "PATCH" ]; then
+  printf '{"success":true,"result":{"id":"rec1","content":"2001:db8::42","ttl":600,"proxied":true}}\n200'
+else
+  printf '{"success":true,"result":[{"id":"rec1","content":"2001:db8::42","ttl":120,"proxied":false,"comment":"old"}]}\n200'
+fi
+"#,
+        );
+        let cf = mock_client(&curl_path);
+
+        // 1. Old-format cache (missing last_ttl/last_proxied) triggers update and backfills cache.
+        let mut state: State = serde_json::from_str(
+            r#"{"zone_id":"zone123","records":{"AAAA:dev.example.com":{"record_id":"rec1","last_ip":"2001:db8::42","updated_at_unix":1}}}"#,
+        )
+        .unwrap();
+        let rec = sample_rec(120, false, None);
+        let cfg = sample_cfg(rec.clone(), &curl_path);
+        let dry = sync_with_addrs(&cfg, &addrs, &mut state, &state_path, None, true, false);
+        assert_eq!(dry.updated, 1);
+        assert!(!log_path.exists());
+
+        let rep = sync_with_addrs(
+            &cfg,
+            &addrs,
+            &mut state,
+            &state_path,
+            Some(&cf),
+            false,
+            false,
+        );
+        assert_eq!(rep.updated, 1);
+        assert_eq!(rep.failed, 0);
+        let logged = fs::read_to_string(&log_path).unwrap();
+        assert!(logged.starts_with("PATCH "));
+        assert!(
+            !logged.contains("\"comment\""),
+            "omitted comment must not overwrite remote"
+        );
+
+        // 2. Exact cache match skips curl completely.
+        fs::remove_file(&log_path).unwrap();
+        let rep = sync_with_addrs(
+            &cfg,
+            &addrs,
+            &mut state,
+            &state_path,
+            Some(&cf),
+            false,
+            false,
+        );
+        assert_eq!(rep.unchanged, 1);
+        assert!(!log_path.exists());
+
+        // 3. TTL-only change triggers dry-run & PATCH.
+        let cfg_ttl = sample_cfg(sample_rec(600, false, None), &curl_path);
+        assert_eq!(
+            sync_with_addrs(&cfg_ttl, &addrs, &mut state, &state_path, None, true, false).updated,
+            1
+        );
+        assert_eq!(
+            sync_with_addrs(
+                &cfg_ttl,
+                &addrs,
+                &mut state,
+                &state_path,
+                Some(&cf),
+                false,
+                false
+            )
+            .updated,
+            1
+        );
+        assert!(fs::read_to_string(&log_path)
+            .unwrap()
+            .contains("\"ttl\":600"));
+
+        // 4. Proxied-only change triggers PATCH; Cloudflare normalizes proxied TTL to 1 (Auto).
+        fs::remove_file(&log_path).unwrap();
+        let cfg_proxied = sample_cfg(sample_rec(600, true, None), &curl_path);
+        assert_eq!(
+            sync_with_addrs(
+                &cfg_proxied,
+                &addrs,
+                &mut state,
+                &state_path,
+                Some(&cf),
+                false,
+                false
+            )
+            .updated,
+            1
+        );
+        let proxied_log = fs::read_to_string(&log_path).unwrap();
+        assert!(proxied_log.contains("\"proxied\":true"));
+        assert!(proxied_log.contains("\"ttl\":1"));
+        let proxied_remote = CfDnsRecord {
+            id: "rec1".into(),
+            content: ip.into(),
+            ttl: 1,
+            proxied: true,
+            comment: Some("old".into()),
+        };
+        assert!(remote_matches(&proxied_remote, ip, &cfg_proxied.records[0]));
+        assert!(state
+            .records
+            .get("AAAA:dev.example.com")
+            .unwrap()
+            .matches_record(ip, &cfg_proxied.records[0]));
+
+        // 5. Comment-only change triggers PATCH.
+        fs::remove_file(&log_path).unwrap();
+        let cfg_comment = sample_cfg(sample_rec(600, true, Some("office")), &curl_path);
+        assert_eq!(
+            sync_with_addrs(
+                &cfg_comment,
+                &addrs,
+                &mut state,
+                &state_path,
+                Some(&cf),
+                false,
+                false
+            )
+            .updated,
+            1
+        );
+        assert!(fs::read_to_string(&log_path)
+            .unwrap()
+            .contains("\"comment\":\"office\""));
+
+        // 6. Discovery path with matching IP/ttl/proxied but different explicit comment still PATCHes.
+        fs::remove_file(&log_path).unwrap();
+        let mut empty_state = State::default();
+        let cfg_discover = sample_cfg(sample_rec(120, false, Some("new")), &curl_path);
+        assert_eq!(
+            sync_with_addrs(
+                &cfg_discover,
+                &addrs,
+                &mut empty_state,
+                &state_path,
+                Some(&cf),
+                false,
+                false
+            )
+            .updated,
+            1
+        );
+        let discover_log = fs::read_to_string(&log_path).unwrap();
+        assert!(discover_log.contains("GET "));
+        assert!(discover_log.contains("PATCH "));
+        assert!(discover_log.contains("\"comment\":\"new\""));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_write_does_not_update_cached_config() {
+        let dir = temp_dir("failed-write");
+        let state_path = dir.join("state.json");
+        let addrs = sample_addr("2001:db8::42");
+        let (curl_path, _) = write_mock_curl(
+            &dir,
+            r#"
+cat >/dev/null
+printf '{"success":false,"errors":[{"code":9999,"message":"boom"}]}\n500'
+"#,
+        );
+        let cf = mock_client(&curl_path);
+        let mut records = BTreeMap::new();
+        records.insert(
+            "AAAA:dev.example.com".into(),
+            RecordState {
+                record_id: "rec1".into(),
+                last_ip: "2001:db8::42".into(),
+                last_ttl: Some(120),
+                last_proxied: Some(false),
+                last_comment: None,
+                updated_at_unix: 1,
+            },
+        );
+        let mut state = State {
+            zone_name: Some("example.com".into()),
+            zone_id: Some("zone123".into()),
+            records,
+        };
+        let cfg = sample_cfg(sample_rec(600, true, Some("new")), &curl_path);
+        let rep = sync_with_addrs(
+            &cfg,
+            &addrs,
+            &mut state,
+            &state_path,
+            Some(&cf),
+            false,
+            false,
+        );
+        assert_eq!(rep.failed, 1);
+        assert_eq!(rep.updated, 0);
+        let cached = state.records.get("AAAA:dev.example.com").unwrap();
+        assert_eq!(cached.last_ttl, Some(120));
+        assert_eq!(cached.last_proxied, Some(false));
+        assert_eq!(cached.last_comment, None);
+        assert!(!state_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_distinguishes_local_cache_and_remote_states_without_writing() {
+        let dir = temp_dir("status-modes");
+        let state_path = dir.join("state.json");
+        let cfg_path = dir.join("config.json");
+        let addrs = sample_addr("2001:db8::42");
+        let (curl_path, log_path) = write_mock_curl(
+            &dir,
+            r#"
+method=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -X) method="$2"; shift 2 ;;
+    *) url="$1"; shift ;;
+  esac
+done
+cat >/dev/null
+printf '%s %s\n' "$method" "$url" >> "$LOG"
+case "$url" in
+  *synced.example.com*)
+    printf '{"success":true,"result":[{"id":"r1","content":"2001:db8::42","ttl":120,"proxied":false,"comment":"ok"}]}\n200' ;;
+  *drift.example.com*)
+    printf '{"success":true,"result":[{"id":"r2","content":"2001:db8::99","ttl":120,"proxied":false}]}\n200' ;;
+  *missing.example.com*)
+    printf '{"success":true,"result":[]}\n200' ;;
+  *)
+    printf '{"success":false,"errors":[{"code":1000,"message":"denied"}]}\n403' ;;
+esac
+"#,
+        );
+        let cf = mock_client(&curl_path);
+
+        let mut records = BTreeMap::new();
+        records.insert(
+            "AAAA:dev.example.com".into(),
+            RecordState {
+                record_id: "rec1".into(),
+                last_ip: "2001:db8::42".into(),
+                last_ttl: Some(120),
+                last_proxied: Some(false),
+                last_comment: None,
+                updated_at_unix: 1,
+            },
+        );
+        let state = State {
+            zone_name: Some("example.com".into()),
+            zone_id: Some("zone123".into()),
+            records,
+        };
+
+        // Local-only status marks cache match as unverified and never invokes curl.
+        let cfg_local = sample_cfg(sample_rec(120, false, None), &curl_path);
+        let mut out = String::new();
+        let errs = format_status(
+            &cfg_local,
+            &cfg_path,
+            &state_path,
+            &state,
+            &addrs,
+            None,
+            &mut out,
+        );
+        assert_eq!(errs, 0);
+        assert!(out.contains("LOCAL MATCH; UNVERIFIED"));
+        assert!(!out.contains("[IN SYNC]"));
+        assert!(!log_path.exists());
+
+        // Local-only status flags config change when IP matches cache.
+        let cfg_changed = sample_cfg(sample_rec(600, false, None), &curl_path);
+        out.clear();
+        format_status(
+            &cfg_changed,
+            &cfg_path,
+            &state_path,
+            &state,
+            &addrs,
+            None,
+            &mut out,
+        );
+        assert!(out.contains("[CONFIG CHANGED]"));
+        assert!(!log_path.exists());
+
+        // Remote read-only check distinguishes synced, drift, missing, and error without writes.
+        let cfg_remote = Config {
+            records: vec![
+                RecordConfig {
+                    name: "synced.example.com".into(),
+                    ..sample_rec(120, false, Some("ok"))
+                },
+                RecordConfig {
+                    name: "drift.example.com".into(),
+                    ..sample_rec(120, false, None)
+                },
+                RecordConfig {
+                    name: "missing.example.com".into(),
+                    ..sample_rec(120, false, None)
+                },
+                RecordConfig {
+                    name: "err.example.com".into(),
+                    ..sample_rec(120, false, None)
+                },
+            ],
+            ..sample_cfg(sample_rec(120, false, None), &curl_path)
+        };
+        out.clear();
+        let errs = format_status(
+            &cfg_remote,
+            &cfg_path,
+            &state_path,
+            &state,
+            &addrs,
+            Some(&cf),
+            &mut out,
+        );
+        assert_eq!(errs, 1);
+        assert!(out.contains("[REMOTE SYNCED]"));
+        assert!(out.contains("[REMOTE DRIFT]"));
+        assert!(out.contains("[REMOTE MISSING]"));
+        assert!(out.contains("[REMOTE ERROR]"));
+        assert!(!state_path.exists());
+        let log_body = fs::read_to_string(&log_path).unwrap();
+        assert!(log_body.contains("GET "));
+        assert!(!log_body.contains("PATCH"));
+        assert!(!log_body.contains("POST"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

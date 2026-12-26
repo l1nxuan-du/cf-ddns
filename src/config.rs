@@ -59,6 +59,15 @@ impl RecordConfig {
             self.name.to_ascii_lowercase()
         )
     }
+
+    /// Cloudflare forces TTL to 1 (Auto) for proxied records.
+    pub fn effective_ttl(&self) -> u32 {
+        if self.proxied {
+            1
+        } else {
+            self.ttl
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -206,7 +215,26 @@ impl Config {
 pub struct RecordState {
     pub record_id: String,
     pub last_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ttl: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_proxied: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_comment: Option<String>,
     pub updated_at_unix: u64,
+}
+
+impl RecordState {
+    /// Returns true only when the cached record ID, IP, and configured record attributes match.
+    /// Old cache entries missing `last_ttl` or `last_proxied` return false so they reconcile once.
+    /// When `rec.comment` is omitted (`None`), remote comments are preserved and not compared.
+    pub fn matches_record(&self, ip_str: &str, rec: &RecordConfig) -> bool {
+        !self.record_id.is_empty()
+            && self.last_ip == ip_str
+            && self.last_ttl == Some(rec.effective_ttl())
+            && self.last_proxied == Some(rec.proxied)
+            && (rec.comment.is_none() || self.last_comment.as_deref() == rec.comment.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -386,16 +414,20 @@ mod tests {
             RecordState {
                 record_id: "rec456".into(),
                 last_ip: "2001:db8::1".into(),
+                last_ttl: Some(120),
+                last_proxied: Some(false),
+                last_comment: Some("home".into()),
                 updated_at_unix: 1_700_000_000,
             },
         );
         s.save(&path).unwrap();
         let loaded = State::load(&path);
         assert_eq!(loaded.zone_id.as_deref(), Some("zone123"));
-        assert_eq!(
-            loaded.records.get("AAAA:dev.example.com").unwrap().last_ip,
-            "2001:db8::1"
-        );
+        let rec = loaded.records.get("AAAA:dev.example.com").unwrap();
+        assert_eq!(rec.last_ip, "2001:db8::1");
+        assert_eq!(rec.last_ttl, Some(120));
+        assert_eq!(rec.last_proxied, Some(false));
+        assert_eq!(rec.last_comment.as_deref(), Some("home"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
