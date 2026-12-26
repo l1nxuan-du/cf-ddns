@@ -192,6 +192,7 @@ mod tests {
     fn mk_rec(iface: &str) -> RecordConfig {
         RecordConfig {
             name: "dev.example.com".into(),
+            record_id: None,
             record_type: RecordType::Aaaa,
             interface: iface.into(),
             ttl: 120,

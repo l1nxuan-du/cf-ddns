@@ -27,6 +27,9 @@ impl std::fmt::Debug for CloudflareClient {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CfDnsRecord {
     pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub record_type: RecordType,
     pub content: String,
     pub ttl: u32,
     pub proxied: bool,
@@ -38,8 +41,15 @@ pub struct CfDnsRecord {
 struct CfEnvelope<T> {
     success: bool,
     result: Option<T>,
+    result_info: Option<PageInfo>,
     #[serde(default)]
     errors: Vec<CfApiError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PageInfo {
+    total_count: Option<usize>,
+    total_pages: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,7 +61,6 @@ struct CfApiError {
 #[derive(Debug, Deserialize)]
 struct CfZone {
     id: String,
-    #[allow(dead_code)]
     name: String,
 }
 
@@ -83,31 +92,41 @@ impl CloudflareClient {
     pub fn resolve_zone_id(&self, zone_name: &str) -> Result<String, ApiError> {
         let url = format!("{CF_API_BASE}/zones?name={}", url_encode(zone_name));
         let env: CfEnvelope<Vec<CfZone>> = self.request("GET", &url, None)?;
-        let zones = env.result.unwrap_or_default();
-        zones
-            .into_iter()
-            .next()
-            .map(|z| z.id)
-            .ok_or_else(|| ApiError {
-                status: 404,
-                message: format!("zone `{zone_name}` not found or token lacks Zone:Read"),
-            })
+        let zones = unique_results(env, "zone")?;
+        match zones.into_iter().next() {
+            Some(z) if z.name.eq_ignore_ascii_case(zone_name) && !z.id.is_empty() => Ok(z.id),
+            Some(_) => Err(invalid("unexpected zone in response")),
+            None => Err(invalid(&format!(
+                "zone `{zone_name}` not found or token lacks Zone:Read"
+            ))),
+        }
     }
 
     pub fn find_record(
         &self,
         zone_id: &str,
-        record_type: RecordType,
-        name: &str,
+        rec: &RecordConfig,
     ) -> Result<Option<CfDnsRecord>, ApiError> {
-        let url = format!(
-            "{CF_API_BASE}/zones/{}/dns_records?type={}&name={}",
-            url_encode(zone_id),
-            record_type.as_str(),
-            url_encode(name)
-        );
-        let env: CfEnvelope<Vec<CfDnsRecord>> = self.request("GET", &url, None)?;
-        Ok(env.result.unwrap_or_default().into_iter().next())
+        let base = format!("{CF_API_BASE}/zones/{}/dns_records", url_encode(zone_id));
+        let found = if let Some(id) = &rec.record_id {
+            let url = format!("{base}/{}", url_encode(id));
+            let env: CfEnvelope<CfDnsRecord> = self.request("GET", &url, None)?;
+            Some(env.result.ok_or_else(|| invalid("missing pinned record"))?)
+        } else {
+            let url = format!(
+                "{base}?type={}&name={}",
+                rec.record_type.as_str(),
+                url_encode(rec.name.trim_end_matches('.'))
+            );
+            let env: CfEnvelope<Vec<CfDnsRecord>> = self.request("GET", &url, None)?;
+            unique_results(env, "DNS record (specify record_id)")?
+                .into_iter()
+                .next()
+        };
+        if let Some(record) = &found {
+            record.verify_identity(rec, rec.record_id.as_deref())?;
+        }
+        Ok(found)
     }
 
     pub fn create_record(
@@ -117,7 +136,7 @@ impl CloudflareClient {
         ip: IpAddr,
     ) -> Result<CfDnsRecord, ApiError> {
         let url = format!("{CF_API_BASE}/zones/{}/dns_records", url_encode(zone_id));
-        let body = build_record_payload(rec, ip);
+        let body = build_record_payload(rec, ip, true);
         let env: CfEnvelope<CfDnsRecord> = self.request("POST", &url, Some(&body))?;
         env.result.ok_or_else(|| ApiError {
             status: 500,
@@ -137,7 +156,7 @@ impl CloudflareClient {
             url_encode(zone_id),
             url_encode(record_id)
         );
-        let body = build_record_payload(rec, ip);
+        let body = build_record_payload(rec, ip, false);
         let env: CfEnvelope<CfDnsRecord> = self.request("PATCH", &url, Some(&body))?;
         env.result.ok_or_else(|| ApiError {
             status: 500,
@@ -151,7 +170,21 @@ impl CloudflareClient {
         url: &str,
         body: Option<&str>,
     ) -> Result<CfEnvelope<T>, ApiError> {
+        self.request_inner(method, url, body).map_err(|mut err| {
+            err.message = err.message.replace(&self.api_token, "<redacted>");
+            err
+        })
+    }
+
+    fn request_inner<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&str>,
+    ) -> Result<CfEnvelope<T>, ApiError> {
         let mut cmd = Command::new(&self.curl_bin);
+        // Must be the first argument. Explicit -K alone still loads ~/.curlrc.
+        cmd.arg("-q").env_remove("CF_DDNS_API_TOKEN");
         cmd.arg("-sS")
             .arg("--connect-timeout")
             .arg("10")
@@ -177,7 +210,7 @@ impl CloudflareClient {
 
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::null());
 
         let mut child = cmd.spawn().map_err(|e| ApiError {
             status: 0,
@@ -195,15 +228,8 @@ impl CloudflareClient {
         })?;
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(ApiError {
-                status: 0,
-                message: if stderr.is_empty() {
-                    format!("curl exited with status {}", output.status)
-                } else {
-                    format!("curl failed: {stderr}")
-                },
-            });
+            // Verbose/trace output can include credentials (even split over lines).
+            return Err(invalid(&format!("curl failed with {}", output.status)));
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -245,14 +271,51 @@ impl CloudflareClient {
     }
 }
 
-fn build_record_payload(rec: &RecordConfig, ip: IpAddr) -> String {
+fn invalid(message: &str) -> ApiError {
+    ApiError {
+        status: 0,
+        message: message.into(),
+    }
+}
+
+fn unique_results<T>(env: CfEnvelope<Vec<T>>, kind: &str) -> Result<Vec<T>, ApiError> {
+    let rows = env.result.ok_or_else(|| invalid("missing list result"))?;
+    if rows.len() > 1
+        || env.result_info.is_some_and(|p| {
+            p.total_count.is_some_and(|n| n != rows.len()) || p.total_pages.is_some_and(|n| n > 1)
+        })
+    {
+        return Err(invalid(&format!("ambiguous or incomplete {kind} lookup")));
+    }
+    Ok(rows)
+}
+
+impl CfDnsRecord {
+    pub fn verify_identity(&self, rec: &RecordConfig, id: Option<&str>) -> Result<(), ApiError> {
+        if self.id.is_empty()
+            || id.is_some_and(|id| self.id != id)
+            || !self
+                .name
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(rec.name.trim_end_matches('.'))
+            || self.record_type != rec.record_type
+        {
+            return Err(invalid("remote DNS record identity mismatch"));
+        }
+        Ok(())
+    }
+}
+
+fn build_record_payload(rec: &RecordConfig, ip: IpAddr, create: bool) -> String {
     let mut obj = json!({
-        "type": rec.record_type.as_str(),
-        "name": rec.name,
         "content": ip.to_string(),
         "ttl": rec.effective_ttl(),
         "proxied": rec.proxied,
     });
+    if create {
+        obj["type"] = json!(rec.record_type.as_str());
+        obj["name"] = json!(rec.name.trim_end_matches('.'));
+    }
     if let Some(ref c) = rec.comment {
         obj["comment"] = json!(c);
     }

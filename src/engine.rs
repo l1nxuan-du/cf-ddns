@@ -2,37 +2,60 @@ use crate::cloudflare::{CfDnsRecord, CloudflareClient};
 use crate::config::{Config, RecordConfig, RecordState, State};
 use crate::ip::{select_address, InterfaceAddr};
 use crate::platform::{list_addresses, start_watcher, WatchEvent};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RETRY_BACKOFF_SECS: [u64; 5] = [5, 15, 45, 120, 300];
 const MAX_DEBOUNCE_CAP_MS: u64 = 10_000;
 
-static LOG_FILE: OnceLock<Mutex<File>> = OnceLock::new();
+static LOG_FILE: Mutex<Option<File>> = Mutex::new(None);
 
-pub fn init_log_file(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create log dir {}: {e}", parent.display()))?;
-        }
+fn private_open(path: &Path, lock: bool) -> Result<File, String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
     let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
+    opts.create(true).read(lock).write(lock).append(!lock);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("failed to open log file {}: {e}", path.display()))?;
-    let _ = LOG_FILE.set(Mutex::new(file));
-    Ok(())
+    opts.open(path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))
+}
+
+fn lock_state(path: &Path, cfg: &Config, config_path: &Path) -> Result<File, String> {
+    // The state inode itself is replaced by rename. Keep the lock inode stable.
+    let file = private_open(&crate::config::lock_path(path), true)?;
+    file.try_lock()
+        .map_err(|e| format!("cannot lock {} for sync: {e}", path.display()))?;
+    if Config::load(config_path)? != *cfg {
+        return Err("configuration changed while acquiring the sync lock".into());
+    }
+    Ok(file)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Refresh {
+    Force,
+    Verify,
+}
+
+type Pending = BTreeMap<String, Refresh>;
+
+fn force_records(cfg: &Config, pending: &mut Pending) {
+    pending.extend(
+        cfg.records
+            .iter()
+            .map(|rec| (rec.state_key(), Refresh::Force)),
+    );
 }
 
 #[derive(Debug, Default)]
@@ -43,6 +66,14 @@ pub struct SyncReport {
     pub failed: usize,
 }
 
+fn client(cfg: &Config, path: &Path) -> Result<CloudflareClient, String> {
+    Ok(CloudflareClient::new(
+        cfg.resolve_api_token(path)?,
+        cfg.curl_bin().into(),
+        cfg.curl_extra_args.clone(),
+    ))
+}
+
 pub fn run_sync(
     cfg: &Config,
     config_path: &Path,
@@ -50,171 +81,195 @@ pub fn run_sync(
     force: bool,
 ) -> Result<SyncReport, String> {
     let state_path = cfg.resolve_state_path(config_path);
-    let mut state = State::load(&state_path);
-    let client = if dry_run {
-        None
-    } else {
-        let token = cfg.resolve_api_token(config_path)?;
-        Some(CloudflareClient::new(
-            token,
-            cfg.curl_bin().to_string(),
-            cfg.curl_extra_args.clone(),
-        ))
-    };
-
-    let report = sync_once(
+    let _lock = (!dry_run)
+        .then(|| lock_state(&state_path, cfg, config_path))
+        .transpose()?;
+    let mut state = State::load(&state_path, cfg)?;
+    let client = (!dry_run).then(|| client(cfg, config_path)).transpose()?;
+    let mut pending = Pending::new();
+    if force {
+        force_records(cfg, &mut pending);
+    }
+    Ok(sync_with_addrs(
         cfg,
+        &list_addresses()?,
         &mut state,
         &state_path,
         client.as_ref(),
         dry_run,
-        force,
-    );
-    Ok(report)
+        &mut pending,
+    ))
 }
 
-pub fn run_watch(cfg: &Config, config_path: &Path) -> Result<(), String> {
-    let token = cfg.resolve_api_token(config_path)?;
-    let state_path = cfg.resolve_state_path(config_path);
-    let mut state = State::load(&state_path);
-    let client = CloudflareClient::new(
-        token,
-        cfg.curl_bin().to_string(),
-        cfg.curl_extra_args.clone(),
-    );
+struct WatchConfig {
+    cfg: Config,
+    client: CloudflareClient,
+    log_path: Option<std::path::PathBuf>,
+}
 
-    let (tx, rx) = mpsc::channel::<WatchEvent>();
-    let _guard = start_watcher(tx)?;
-
-    log(&format!(
-        "watching {} record(s) via OS kernel events (zero polling, debounce={}ms)",
-        cfg.records.len(),
-        cfg.debounce_ms
-    ));
-
-    // Initial sync on startup (verify/reconcile once; never polls once settled).
-    let mut retry_idx: usize = 0;
-    let initial = sync_once(cfg, &mut state, &state_path, Some(&client), false, false);
-    let mut next_retry: Option<Instant> = if initial.failed > 0 {
-        let wait = RETRY_BACKOFF_SECS[0];
-        retry_idx = 1;
-        log(&format!(
-            "initial sync had {} failure(s); retrying in {wait}s",
-            initial.failed
-        ));
-        Some(Instant::now() + Duration::from_secs(wait))
-    } else {
-        None
-    };
-
-    let debounce = Duration::from_millis(cfg.debounce_ms);
-    let max_cap = Duration::from_millis(MAX_DEBOUNCE_CAP_MS.max(cfg.debounce_ms));
-
-    loop {
-        let (event, from_retry_timer) = match next_retry {
-            None => match rx.recv() {
-                Ok(ev) => (ev, false),
-                Err(_) => return Err("OS network watcher stopped unexpectedly".into()),
-            },
-            Some(deadline) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    (WatchEvent::NetworkChanged, true)
-                } else {
-                    match rx.recv_timeout(deadline - now) {
-                        Ok(ev) => (ev, false),
-                        Err(RecvTimeoutError::Timeout) => (WatchEvent::NetworkChanged, true),
-                        Err(RecvTimeoutError::Disconnected) => {
-                            return Err("OS network watcher stopped unexpectedly".into());
-                        }
-                    }
-                }
-            }
-        };
-
-        if event == WatchEvent::Shutdown {
-            log("received shutdown signal; exiting cleanly");
-            break;
-        }
-
-        // Any fresh OS event or manual SIGHUP starts a clean retry budget.
-        if !from_retry_timer {
-            retry_idx = 0;
-        }
-
-        let mut force = event == WatchEvent::ForceRefresh;
-
-        // Debounce rapid bursts of kernel address/link events (e.g., SLAAC + DAD).
-        if !force && !from_retry_timer && debounce > Duration::ZERO {
-            let started = Instant::now();
-            loop {
-                let elapsed = started.elapsed();
-                if elapsed >= max_cap {
-                    break;
-                }
-                let remaining = debounce.min(max_cap - elapsed);
-                match rx.recv_timeout(remaining) {
-                    Ok(WatchEvent::Shutdown) => {
-                        log("received shutdown signal during debounce; exiting cleanly");
-                        return Ok(());
-                    }
-                    Ok(WatchEvent::ForceRefresh) => {
-                        force = true;
-                        break;
-                    }
-                    Ok(WatchEvent::NetworkChanged) => {
-                        continue;
-                    }
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        return Err("OS network watcher stopped unexpectedly".into());
-                    }
-                }
-            }
-        }
-
-        let report = sync_once(cfg, &mut state, &state_path, Some(&client), false, force);
-        if report.failed > 0 {
-            if retry_idx < RETRY_BACKOFF_SECS.len() {
-                let wait = RETRY_BACKOFF_SECS[retry_idx];
-                retry_idx += 1;
-                next_retry = Some(Instant::now() + Duration::from_secs(wait));
-                log(&format!(
-                    "sync had {} failure(s); retry {}/{} in {wait}s",
-                    report.failed,
-                    retry_idx,
-                    RETRY_BACKOFF_SECS.len()
-                ));
-            } else {
-                next_retry = None;
-                log("max transient retries reached; waiting for next OS network event");
-            }
-        } else {
-            retry_idx = 0;
-            next_retry = None;
-        }
+impl WatchConfig {
+    fn load(cfg: Config, path: &Path, log: Option<&Path>) -> Result<Self, String> {
+        let log_path = log
+            .map(Path::to_owned)
+            .or_else(|| cfg.resolve_log_path(path));
+        cfg.validate_paths(path, log_path.as_deref())?;
+        let client = client(&cfg, path)?;
+        Ok(Self {
+            cfg,
+            client,
+            log_path,
+        })
     }
 
-    Ok(())
+    fn switch_log(&self) -> Result<(), String> {
+        let file = self
+            .log_path
+            .as_deref()
+            .map(|path| private_open(path, false))
+            .transpose()?;
+        *LOG_FILE.lock().map_err(|_| "log lock poisoned")? = file;
+        Ok(())
+    }
 }
 
-pub fn run_status(cfg: &Config, config_path: &Path, remote: bool) -> Result<(), String> {
-    let state_path = cfg.resolve_state_path(config_path);
-    let state = State::load(&state_path);
-    let addrs = list_addresses()?;
-    let client = if remote {
-        let token = cfg.resolve_api_token(config_path)?;
-        Some(CloudflareClient::new(
-            token,
-            cfg.curl_bin().to_string(),
-            cfg.curl_extra_args.clone(),
-        ))
-    } else {
-        None
-    };
+pub fn run_watch(
+    cfg: Config,
+    config_path: &Path,
+    log_override: Option<&Path>,
+) -> Result<(), String> {
+    let mut active = WatchConfig::load(cfg, config_path, log_override)?;
+    active.switch_log()?;
+    let (tx, rx) = mpsc::channel::<WatchEvent>();
+    let _guard = start_watcher(tx)?;
+    log(&format!(
+        "watching {} record(s) via OS kernel events (zero polling, debounce={}ms)",
+        active.cfg.records.len(),
+        active.cfg.debounce_ms
+    ));
+    let mut retry_idx = 0;
+    let mut pending = Pending::new();
+    let mut reload = false;
+    let mut force_all = false;
+    loop {
+        let result = (|| -> Result<SyncReport, String> {
+            // Reload only when there is work. Keep the last valid configuration
+            // on failure, without writing stale settings over a manual sync.
+            let candidate = if reload {
+                Some(WatchConfig::load(
+                    Config::load(config_path)?,
+                    config_path,
+                    log_override,
+                )?)
+            } else {
+                None
+            };
+            let cfg = &candidate.as_ref().unwrap_or(&active).cfg;
+            let state_path = cfg.resolve_state_path(config_path);
+            let _lock = lock_state(&state_path, cfg, config_path)?;
+            let mut state = State::load(&state_path, cfg)?;
+            if let Some(new) = candidate {
+                if new.log_path != active.log_path {
+                    new.switch_log()?;
+                }
+                if new.cfg.zone_id != active.cfg.zone_id || new.cfg.zone != active.cfg.zone {
+                    pending.clear();
+                }
+                active = new;
+            }
+            let cfg = &active.cfg;
+            pending.retain(|k, _| cfg.records.iter().any(|rec| rec.state_key() == *k));
+            if force_all {
+                force_records(cfg, &mut pending);
+                force_all = false;
+            }
+            Ok(sync_with_addrs(
+                cfg,
+                &list_addresses()?,
+                &mut state,
+                &state_path,
+                Some(&active.client),
+                false,
+                &mut pending,
+            ))
+        })();
+        reload = true;
+        let failed = match result {
+            Ok(report) => report.failed,
+            Err(e) => {
+                log_error(&e);
+                1
+            }
+        };
+        let retry = if failed > 0 {
+            let wait = RETRY_BACKOFF_SECS[retry_idx];
+            retry_idx = (retry_idx + 1).min(RETRY_BACKOFF_SECS.len() - 1);
+            log(&format!(
+                "sync had {failed} failure(s); retrying in {wait}s"
+            ));
+            Some(Duration::from_secs(wait))
+        } else {
+            retry_idx = 0;
+            None
+        };
+        let Some(next) = wait_event(&rx, retry, active.cfg.debounce_ms)? else {
+            continue;
+        };
+        if next == WatchEvent::Shutdown {
+            log("received shutdown signal; exiting cleanly");
+            return Ok(());
+        }
+        if next == WatchEvent::ForceRefresh {
+            retry_idx = 0;
+            force_all = true;
+        }
+    }
+}
 
+// None is a retry deadline. Only network events are debounced.
+fn wait_event(
+    rx: &mpsc::Receiver<WatchEvent>,
+    retry: Option<Duration>,
+    debounce_ms: u64,
+) -> Result<Option<WatchEvent>, String> {
+    let disconnected = "OS network watcher stopped unexpectedly";
+    let event = if let Some(wait) = retry {
+        match rx.recv_timeout(wait) {
+            Ok(ev) => ev,
+            Err(RecvTimeoutError::Timeout) => return Ok(None),
+            Err(RecvTimeoutError::Disconnected) => return Err(disconnected.into()),
+        }
+    } else {
+        rx.recv().map_err(|_| disconnected)?
+    };
+    if event == WatchEvent::NetworkChanged && debounce_ms > 0 {
+        let started = Instant::now();
+        let debounce = Duration::from_millis(debounce_ms);
+        let cap = Duration::from_millis(MAX_DEBOUNCE_CAP_MS.max(debounce_ms));
+        while let Some(left) = cap.checked_sub(started.elapsed()) {
+            match rx.recv_timeout(debounce.min(left)) {
+                Ok(WatchEvent::NetworkChanged) => continue,
+                Ok(ev) => return Ok(Some(ev)),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return Err(disconnected.into()),
+            }
+        }
+    }
+    Ok(Some(event))
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct StatusReport {
+    errors: usize,
+    mismatches: usize,
+}
+
+pub fn run_status(cfg: &Config, config_path: &Path, remote: bool) -> Result<bool, String> {
+    let state_path = cfg.resolve_state_path(config_path);
+    let state = State::load(&state_path, cfg)?;
+    let addrs = list_addresses()?;
+    let client = remote.then(|| client(cfg, config_path)).transpose()?;
     let mut out = String::new();
-    let errors = format_status(
+    let report = format_status(
         cfg,
         config_path,
         &state_path,
@@ -224,10 +279,11 @@ pub fn run_status(cfg: &Config, config_path: &Path, remote: bool) -> Result<(), 
         &mut out,
     );
     print!("{out}");
-    if errors > 0 {
+    if report.errors > 0 {
+        let errors = report.errors;
         return Err(format!("{errors} record(s) failed remote verification"));
     }
-    Ok(())
+    Ok(report.mismatches == 0)
 }
 
 fn format_status(
@@ -238,7 +294,7 @@ fn format_status(
     addrs: &[InterfaceAddr],
     remote_client: Option<&CloudflareClient>,
     out: &mut String,
-) -> usize {
+) -> StatusReport {
     use std::fmt::Write as _;
 
     let _ = writeln!(out, "Config: {}", config_path.display());
@@ -255,34 +311,19 @@ fn format_status(
         );
     }
 
-    let cached_zone_id = cfg
-        .zone_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            state
-                .zone_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-        });
-
     let mut remote_zone_id: Option<Result<String, String>> = None;
     if let Some(cf) = remote_client {
-        let resolved = resolve_zone_id_readonly(cfg, state, cf);
+        let resolved = resolve_zone_id(cfg, cf);
         if let Ok(ref zid) = resolved {
             let _ = writeln!(out, "ZoneID: {zid}");
         }
         remote_zone_id = Some(resolved);
-    } else if let Some(ref zid) = cached_zone_id {
+    } else if let Some(ref zid) = state.zone_id {
         let _ = writeln!(out, "ZoneID: {zid}");
     }
     let _ = writeln!(out);
 
-    let mut errors = 0usize;
+    let mut report = StatusReport::default();
     for rec in &cfg.records {
         let key = rec.state_key();
         let current = select_address(addrs, rec);
@@ -301,7 +342,7 @@ fn format_status(
             {
                 Ok(z) => z.as_str(),
                 Err(e) => {
-                    errors += 1;
+                    report.errors += 1;
                     let _ = writeln!(
                         out,
                         "{:<28} {:<4} iface={:<10} current={:<40} remote=<error> [REMOTE ERROR] {e}",
@@ -313,14 +354,20 @@ fn format_status(
                     continue;
                 }
             };
-            match cf.find_record(zid, rec.record_type, &rec.name) {
+            match cf.find_record(zid, rec) {
                 Ok(Some(existing)) => {
                     let status = match current {
-                        None => "NO ELIGIBLE IP",
                         Some(ip) if remote_matches(&existing, &ip.to_string(), rec) => {
                             "REMOTE SYNCED"
                         }
-                        Some(_) => "REMOTE DRIFT",
+                        other => {
+                            report.mismatches += 1;
+                            if other.is_some() {
+                                "REMOTE DRIFT"
+                            } else {
+                                "NO ELIGIBLE IP"
+                            }
+                        }
                     };
                     let mut detail = format!("ttl={} proxied={}", existing.ttl, existing.proxied);
                     if let Some(ref want) = rec.comment {
@@ -340,6 +387,7 @@ fn format_status(
                     );
                 }
                 Ok(None) => {
+                    report.mismatches += 1;
                     let _ = writeln!(
                         out,
                         "{:<28} {:<4} iface={:<10} current={:<40} remote=<missing> [REMOTE MISSING]",
@@ -350,7 +398,7 @@ fn format_status(
                     );
                 }
                 Err(e) => {
-                    errors += 1;
+                    report.errors += 1;
                     let _ = writeln!(
                         out,
                         "{:<28} {:<4} iface={:<10} current={:<40} remote=<error> [REMOTE ERROR] {e}",
@@ -384,29 +432,7 @@ fn format_status(
         }
     }
 
-    errors
-}
-
-fn sync_once(
-    cfg: &Config,
-    state: &mut State,
-    state_path: &Path,
-    client: Option<&CloudflareClient>,
-    dry_run: bool,
-    force: bool,
-) -> SyncReport {
-    let addrs = match list_addresses() {
-        Ok(a) => a,
-        Err(e) => {
-            log(&format!("ERROR reading local interfaces: {e}"));
-            return SyncReport {
-                failed: cfg.records.len(),
-                ..SyncReport::default()
-            };
-        }
-    };
-
-    sync_with_addrs(cfg, &addrs, state, state_path, client, dry_run, force)
+    report
 }
 
 fn sync_with_addrs(
@@ -416,13 +442,36 @@ fn sync_with_addrs(
     state_path: &Path,
     client: Option<&CloudflareClient>,
     dry_run: bool,
-    force: bool,
+    pending: &mut Pending,
 ) -> SyncReport {
     let mut report = SyncReport::default();
-    let mut state_dirty = false;
+    let mut verified = Vec::new();
+    let selected: Vec<_> = cfg
+        .records
+        .iter()
+        .map(|rec| (rec, select_address(addrs, rec)))
+        .collect();
+    // A retry can discover a recreated zone. Invalidate the whole snapshot
+    // before any earlier record can take the cache fast path.
+    let mut zone = if !dry_run
+        && selected
+            .iter()
+            .any(|(rec, ip)| ip.is_some() && pending.contains_key(&rec.state_key()))
+    {
+        let result = resolve_zone_id(cfg, client.expect("live sync requires a client"));
+        if let Ok(id) = &result {
+            if state.zone_id.as_ref() != Some(id) {
+                state.records.clear();
+                state.zone_id = Some(id.clone());
+            }
+        }
+        Some(result)
+    } else {
+        state.zone_id.clone().map(Ok)
+    };
 
-    for rec in &cfg.records {
-        let Some(ip) = select_address(addrs, rec) else {
+    for (rec, ip) in selected {
+        let Some(ip) = ip else {
             report.skipped_no_ip += 1;
             log(&format!(
                 "SKIP {} ({}) on {}: no eligible global address (keeping existing DNS record)",
@@ -437,7 +486,8 @@ fn sync_with_addrs(
         let key = rec.state_key();
         let cached = state.records.get(&key).cloned();
 
-        if !force
+        let refresh = pending.get(&key).copied();
+        if refresh.is_none()
             && cached
                 .as_ref()
                 .is_some_and(|c| c.matches_record(&ip_str, rec))
@@ -467,14 +517,12 @@ fn sync_with_addrs(
             continue;
         }
 
+        // A failed response may follow a successful write. Re-check remotely
+        // even if the address changes back to the cached value before retry.
+        pending.entry(key.clone()).or_insert(Refresh::Verify);
         let cf = client.expect("client required when not dry_run");
-        let zone_id = match ensure_zone_id(cfg, state, cf) {
-            Ok((zid, changed)) => {
-                if changed {
-                    state_dirty = true;
-                }
-                zid
-            }
+        let zone_id = match zone.get_or_insert_with(|| resolve_zone_id(cfg, cf)) {
+            Ok(zid) => zid.as_str(),
             Err(e) => {
                 log(&format!("ERROR resolving zone_id for {}: {e}", rec.name));
                 report.failed += 1;
@@ -482,13 +530,17 @@ fn sync_with_addrs(
             }
         };
 
-        match upsert_record(cf, &zone_id, rec, ip, cached.as_ref(), force) {
+        match upsert_record(cf, zone_id, rec, ip, refresh == Some(Refresh::Force)) {
             Ok((record_id, action)) => {
+                pending.remove(&key);
+                verified.push(key.clone());
+                state.zone_id = Some(zone_id.into());
                 let now = unix_now();
                 state.records.insert(
                     key,
                     RecordState {
                         record_id,
+                        pinned: rec.record_id.is_some(),
                         last_ip: ip_str.clone(),
                         last_ttl: Some(rec.effective_ttl()),
                         last_proxied: Some(rec.proxied),
@@ -496,7 +548,6 @@ fn sync_with_addrs(
                         updated_at_unix: now,
                     },
                 );
-                state_dirty = true;
                 if action == UpsertAction::UnchangedRemote {
                     report.unchanged += 1;
                     log(&format!(
@@ -529,9 +580,11 @@ fn sync_with_addrs(
         }
     }
 
-    if state_dirty && !dry_run {
+    if !verified.is_empty() {
         if let Err(e) = state.save(state_path) {
-            log(&format!("WARN failed to persist state file: {e}"));
+            pending.extend(verified.into_iter().map(|key| (key, Refresh::Verify)));
+            log_error(&format!("failed to persist state file: {e}"));
+            report.failed += 1;
         }
     }
 
@@ -543,6 +596,11 @@ fn describe_change(cached: Option<&RecordState>, ip_str: &str, rec: &RecordConfi
         return format!("<none> -> {ip_str}");
     };
     let mut parts = Vec::new();
+    if c.pinned != rec.record_id.is_some()
+        || rec.record_id.as_ref().is_some_and(|id| id != &c.record_id)
+    {
+        parts.push("record_id changed".into());
+    }
     if c.last_ip != ip_str {
         parts.push(format!("{} -> {ip_str}", c.last_ip));
     }
@@ -583,33 +641,20 @@ fn fmt_opt_bool(v: Option<bool>) -> &'static str {
 }
 
 fn remote_matches(existing: &CfDnsRecord, ip_str: &str, rec: &RecordConfig) -> bool {
-    existing.content == ip_str
-        && existing.ttl == rec.effective_ttl()
-        && existing.proxied == rec.proxied
-        && (rec.comment.is_none() || existing.comment.as_deref() == rec.comment.as_deref())
+    rec.matches(
+        ip_str,
+        &existing.content,
+        Some(existing.ttl),
+        Some(existing.proxied),
+        existing.comment.as_deref(),
+    )
 }
 
-fn resolve_zone_id_readonly(
-    cfg: &Config,
-    state: &State,
-    cf: &CloudflareClient,
-) -> Result<String, String> {
-    if let Some(ref zid) = cfg.zone_id {
-        if !zid.trim().is_empty() {
-            return Ok(zid.trim().to_string());
-        }
+fn resolve_zone_id(cfg: &Config, cf: &CloudflareClient) -> Result<String, String> {
+    if let Some(id) = cfg.zone_id() {
+        return Ok(id.to_owned());
     }
-    let zone = cfg
-        .zone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing `zone` and `zone_id`".to_string())?;
-    if let (Some(ref cached_zone), Some(ref zid)) = (&state.zone_name, &state.zone_id) {
-        if !zid.trim().is_empty() && cached_zone.eq_ignore_ascii_case(zone) {
-            return Ok(zid.trim().to_string());
-        }
-    }
+    let zone = cfg.zone.as_deref().ok_or("missing zone")?.trim();
     cf.resolve_zone_id(zone).map_err(|e| e.to_string())
 }
 
@@ -630,75 +675,41 @@ impl UpsertAction {
     }
 }
 
-fn ensure_zone_id(
-    cfg: &Config,
-    state: &mut State,
-    cf: &CloudflareClient,
-) -> Result<(String, bool), String> {
-    if let Some(ref zid) = cfg.zone_id {
-        if !zid.trim().is_empty() {
-            return Ok((zid.trim().to_string(), false));
-        }
-    }
-    let zone = cfg
-        .zone
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing `zone` and `zone_id`".to_string())?;
-    if let (Some(ref cached_zone), Some(ref zid)) = (&state.zone_name, &state.zone_id) {
-        if !zid.trim().is_empty() && cached_zone.eq_ignore_ascii_case(zone) {
-            return Ok((zid.trim().to_string(), false));
-        }
-    }
-    let zid = cf.resolve_zone_id(zone).map_err(|e| e.to_string())?;
-    state.zone_name = Some(zone.to_ascii_lowercase());
-    state.zone_id = Some(zid.clone());
-    Ok((zid, true))
-}
-
 fn upsert_record(
     cf: &CloudflareClient,
     zone_id: &str,
     rec: &RecordConfig,
     ip: std::net::IpAddr,
-    cached: Option<&RecordState>,
     force: bool,
 ) -> Result<(String, UpsertAction), String> {
-    // Fast path: cached record_id exists -> single PATCH call.
-    if let Some(c) = cached {
-        if !c.record_id.is_empty() {
-            match cf.patch_record(zone_id, &c.record_id, rec, ip) {
-                Ok(updated) => return Ok((updated.id, UpsertAction::Updated)),
-                Err(e) if e.status == 404 => {
-                    log(&format!(
-                        "cached record_id {} for {} no longer exists on Cloudflare; re-discovering",
-                        c.record_id, rec.name
-                    ));
-                }
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-    }
-
-    // Discovery path: look up existing record or create it.
-    if let Some(existing) = cf
-        .find_record(zone_id, rec.record_type, &rec.name)
-        .map_err(|e| e.to_string())?
-    {
-        if !force && remote_matches(&existing, &ip.to_string(), rec) {
+    // A cached ID is only a snapshot. Re-discover before every write, including
+    // a retry after a lost response. A pinned ID is verified by the client.
+    let existing = cf.find_record(zone_id, rec).map_err(|e| e.to_string())?;
+    let ip_str = ip.to_string();
+    let (written, action) = if let Some(existing) = existing {
+        if !force && remote_matches(&existing, &ip_str, rec) {
             return Ok((existing.id, UpsertAction::UnchangedRemote));
         }
         let updated = cf
             .patch_record(zone_id, &existing.id, rec, ip)
             .map_err(|e| e.to_string())?;
-        return Ok((updated.id, UpsertAction::Updated));
+        updated
+            .verify_identity(rec, Some(&existing.id))
+            .map_err(|e| e.to_string())?;
+        (updated, UpsertAction::Updated)
+    } else {
+        let created = cf
+            .create_record(zone_id, rec, ip)
+            .map_err(|e| e.to_string())?;
+        created
+            .verify_identity(rec, None)
+            .map_err(|e| e.to_string())?;
+        (created, UpsertAction::Created)
+    };
+    if !remote_matches(&written, &ip_str, rec) {
+        return Err("Cloudflare write result differs from requested record".into());
     }
-
-    let created = cf
-        .create_record(zone_id, rec, ip)
-        .map_err(|e| e.to_string())?;
-    Ok((created.id, UpsertAction::Created))
+    Ok((written.id, action))
 }
 
 fn unix_now() -> u64 {
@@ -716,8 +727,8 @@ fn log(msg: &str) {
     let secs = unix_now();
     let (y, m, d, hh, mm, ss) = unix_to_utc(secs);
     let line = format!("[{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z] {msg}");
-    if let Some(lock) = LOG_FILE.get() {
-        if let Ok(mut f) = lock.lock() {
+    if let Ok(mut lock) = LOG_FILE.lock() {
+        if let Some(f) = lock.as_mut() {
             let _ = writeln!(f, "{line}");
             return;
         }
@@ -823,6 +834,7 @@ mod tests {
     fn sample_rec(ttl: u32, proxied: bool, comment: Option<&str>) -> RecordConfig {
         RecordConfig {
             name: "dev.example.com".into(),
+            record_id: None,
             record_type: RecordType::Aaaa,
             interface: "en0".into(),
             ttl,
@@ -862,9 +874,9 @@ done
 cat >/dev/null
 printf '%s %s\n' "$method" "$data" >> "$LOG"
 if [ "$method" = "PATCH" ]; then
-  printf '{"success":true,"result":{"id":"rec1","content":"2001:db8::42","ttl":600,"proxied":true}}\n200'
+  printf '{"success":true,"result":{"id":"rec1","name":"dev.example.com","type":"AAAA",%s}\n200' "${data#\{}"
 else
-  printf '{"success":true,"result":[{"id":"rec1","content":"2001:db8::42","ttl":120,"proxied":false,"comment":"old"}]}\n200'
+  printf '{"success":true,"result":[{"id":"rec1","name":"dev.example.com","type":"AAAA","content":"2001:db8::43","ttl":120,"proxied":false,"comment":"old"}]}\n200'
 fi
 "#,
         );
@@ -877,7 +889,15 @@ fi
         .unwrap();
         let rec = sample_rec(120, false, None);
         let cfg = sample_cfg(rec.clone(), &curl_path);
-        let dry = sync_with_addrs(&cfg, &addrs, &mut state, &state_path, None, true, false);
+        let dry = sync_with_addrs(
+            &cfg,
+            &addrs,
+            &mut state,
+            &state_path,
+            None,
+            true,
+            &mut Pending::new(),
+        );
         assert_eq!(dry.updated, 1);
         assert!(!log_path.exists());
 
@@ -888,12 +908,13 @@ fi
             &state_path,
             Some(&cf),
             false,
-            false,
+            &mut Pending::new(),
         );
         assert_eq!(rep.updated, 1);
         assert_eq!(rep.failed, 0);
         let logged = fs::read_to_string(&log_path).unwrap();
-        assert!(logged.starts_with("PATCH "));
+        assert!(logged.starts_with("GET "));
+        assert!(logged.contains("PATCH "));
         assert!(
             !logged.contains("\"comment\""),
             "omitted comment must not overwrite remote"
@@ -908,7 +929,7 @@ fi
             &state_path,
             Some(&cf),
             false,
-            false,
+            &mut Pending::new(),
         );
         assert_eq!(rep.unchanged, 1);
         assert!(!log_path.exists());
@@ -916,7 +937,16 @@ fi
         // 3. TTL-only change triggers dry-run & PATCH.
         let cfg_ttl = sample_cfg(sample_rec(600, false, None), &curl_path);
         assert_eq!(
-            sync_with_addrs(&cfg_ttl, &addrs, &mut state, &state_path, None, true, false).updated,
+            sync_with_addrs(
+                &cfg_ttl,
+                &addrs,
+                &mut state,
+                &state_path,
+                None,
+                true,
+                &mut Pending::new()
+            )
+            .updated,
             1
         );
         assert_eq!(
@@ -927,7 +957,7 @@ fi
                 &state_path,
                 Some(&cf),
                 false,
-                false
+                &mut Pending::new()
             )
             .updated,
             1
@@ -947,7 +977,7 @@ fi
                 &state_path,
                 Some(&cf),
                 false,
-                false
+                &mut Pending::new()
             )
             .updated,
             1
@@ -956,6 +986,8 @@ fi
         assert!(proxied_log.contains("\"proxied\":true"));
         assert!(proxied_log.contains("\"ttl\":1"));
         let proxied_remote = CfDnsRecord {
+            name: "dev.example.com".into(),
+            record_type: RecordType::Aaaa,
             id: "rec1".into(),
             content: ip.into(),
             ttl: 1,
@@ -980,7 +1012,7 @@ fi
                 &state_path,
                 Some(&cf),
                 false,
-                false
+                &mut Pending::new()
             )
             .updated,
             1
@@ -1001,7 +1033,7 @@ fi
                 &state_path,
                 Some(&cf),
                 false,
-                false
+                &mut Pending::new()
             )
             .updated,
             1
@@ -1032,6 +1064,7 @@ printf '{"success":false,"errors":[{"code":9999,"message":"boom"}]}\n500'
             "AAAA:dev.example.com".into(),
             RecordState {
                 record_id: "rec1".into(),
+                pinned: false,
                 last_ip: "2001:db8::42".into(),
                 last_ttl: Some(120),
                 last_proxied: Some(false),
@@ -1052,7 +1085,7 @@ printf '{"success":false,"errors":[{"code":9999,"message":"boom"}]}\n500'
             &state_path,
             Some(&cf),
             false,
-            false,
+            &mut Pending::new(),
         );
         assert_eq!(rep.failed, 1);
         assert_eq!(rep.updated, 0);
@@ -1085,9 +1118,9 @@ cat >/dev/null
 printf '%s %s\n' "$method" "$url" >> "$LOG"
 case "$url" in
   *synced.example.com*)
-    printf '{"success":true,"result":[{"id":"r1","content":"2001:db8::42","ttl":120,"proxied":false,"comment":"ok"}]}\n200' ;;
+    printf '{"success":true,"result":[{"id":"r1","name":"synced.example.com","type":"AAAA","content":"2001:db8::42","ttl":120,"proxied":false,"comment":"ok"}]}\n200' ;;
   *drift.example.com*)
-    printf '{"success":true,"result":[{"id":"r2","content":"2001:db8::99","ttl":120,"proxied":false}]}\n200' ;;
+    printf '{"success":true,"result":[{"id":"r2","name":"drift.example.com","type":"AAAA","content":"2001:db8::99","ttl":120,"proxied":false}]}\n200' ;;
   *missing.example.com*)
     printf '{"success":true,"result":[]}\n200' ;;
   *)
@@ -1102,6 +1135,7 @@ esac
             "AAAA:dev.example.com".into(),
             RecordState {
                 record_id: "rec1".into(),
+                pinned: false,
                 last_ip: "2001:db8::42".into(),
                 last_ttl: Some(120),
                 last_proxied: Some(false),
@@ -1127,7 +1161,7 @@ esac
             None,
             &mut out,
         );
-        assert_eq!(errs, 0);
+        assert_eq!(errs.errors, 0);
         assert!(out.contains("LOCAL MATCH; UNVERIFIED"));
         assert!(!out.contains("[IN SYNC]"));
         assert!(!log_path.exists());
@@ -1179,7 +1213,8 @@ esac
             Some(&cf),
             &mut out,
         );
-        assert_eq!(errs, 1);
+        assert_eq!(errs.errors, 1);
+        assert_eq!(errs.mismatches, 2);
         assert!(out.contains("[REMOTE SYNCED]"));
         assert!(out.contains("[REMOTE DRIFT]"));
         assert!(out.contains("[REMOTE MISSING]"));
@@ -1191,5 +1226,202 @@ esac
         assert!(!log_body.contains("POST"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ownership_conflicts_do_not_write_even_when_forced() {
+        let dir = temp_dir("identity");
+        let (curl, calls) = write_mock_curl(
+            &dir,
+            r#"
+test "$1" = "-q"
+cat >/dev/null
+printf '%s\n' "$*" | tr '\n' ' ' >> "$LOG"
+echo >> "$LOG"
+case "$*" in
+  *"/dns_records/pin") printf '{"success":true,"result":{"id":"pin","type":"AAAA","name":"renamed.example.com","content":"2001:db8::42","ttl":120,"proxied":false}}\n200';;
+  *) printf '{"success":true,"result":[{"id":"one","type":"AAAA","name":"dev.example.com","content":"2001:db8::42","ttl":120,"proxied":false},{"id":"two","type":"AAAA","name":"dev.example.com","content":"2001:db8::99","ttl":120,"proxied":false}]}\n200';;
+esac
+"#,
+        );
+        let cf = mock_client(&curl);
+        let mut rec = sample_rec(120, false, None);
+        for id in [None, Some("pin".to_owned())] {
+            rec.record_id = id;
+            let err = upsert_record(&cf, "zone", &rec, "2001:db8::42".parse().unwrap(), true)
+                .unwrap_err();
+            assert!(err.contains(if rec.record_id.is_some() {
+                "identity mismatch"
+            } else {
+                "ambiguous"
+            }));
+        }
+        let log = fs::read_to_string(calls).unwrap();
+        assert_eq!(log.lines().count(), 2);
+        assert!(log.lines().all(|l| l.contains("-X GET")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forced_retries_preserve_only_failed_records() {
+        let dir = temp_dir("retry");
+        let (curl, calls) = write_mock_curl(
+            &dir,
+            r#"
+cat >/dev/null
+printf '%s\n' "$*" | tr '\n' ' ' >> "$LOG"
+echo >> "$LOG"
+case "$*" in
+  *"/dns_records/bad"*) id=bad;;
+  *) id=good;;
+esac
+case "$*" in
+  *"-X PATCH"*"/dns_records/bad"*)
+    if [ ! -e "$LOG.retry" ]; then touch "$LOG.retry"; exit 28; fi;;
+esac
+printf '{"success":true,"result":{"id":"%s","type":"AAAA","name":"%s.example.com","content":"2001:db8::42","ttl":120,"proxied":false}}\n200' "$id" "$id"
+"#,
+        );
+        let cf = mock_client(&curl);
+        let path = dir.join("state.json");
+        let mut cfg = sample_cfg(sample_rec(120, false, None), &curl);
+        cfg.records = ["good", "bad"]
+            .into_iter()
+            .map(|id| RecordConfig {
+                name: format!("{id}.example.com"),
+                record_id: Some(id.into()),
+                ..sample_rec(120, false, None)
+            })
+            .collect();
+        let addrs = sample_addr("2001:db8::42");
+        let run = |pending: &mut Pending| {
+            let mut state = State::load(&path, &cfg).unwrap();
+            sync_with_addrs(&cfg, &addrs, &mut state, &path, Some(&cf), false, pending)
+        };
+        let mut pending = Pending::new();
+        assert_eq!(run(&mut pending).unchanged, 2);
+        force_records(&cfg, &mut pending);
+        assert_eq!(run(&mut pending).failed, 1);
+        assert_eq!(
+            pending,
+            Pending::from([(cfg.records[1].state_key(), Refresh::Force)])
+        );
+        fs::remove_file(&calls).unwrap();
+        assert_eq!(run(&mut pending).updated, 1);
+        assert!(pending.is_empty());
+        let log = fs::read_to_string(calls).unwrap();
+        assert_eq!(log.lines().count(), 2);
+        assert!(log.lines().all(|l| l.contains("/dns_records/bad")));
+        assert!(!log.contains("\"name\""));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn transport_and_api_failures_redact_credentials() {
+        let dir = temp_dir("redaction");
+        for (script, expected) in [
+            ("cat >&2; exit 28", "28"),
+            (
+                r#"cat >/dev/null; printf '{"success":false,"errors":[{"message":"token test-token"}]}\n403'"#,
+                "<redacted>",
+            ),
+        ] {
+            let (curl, _) = write_mock_curl(&dir, script);
+            let err = mock_client(&curl)
+                .resolve_zone_id("example.com")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected));
+            assert!(!err.contains("test-token"));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn lost_response_then_return_to_cached_ip_requires_remote_verification() {
+        let dir = temp_dir("lost-response");
+        let (curl, calls) = write_mock_curl(
+            &dir,
+            r#"
+cat >/dev/null
+case "$*" in
+  *"-X PATCH"*)
+    echo PATCH >> "$LOG"
+    if [ ! -e "$LOG.applied" ]; then touch "$LOG.applied"; exit 28; fi
+    printf '{"success":true,"result":{"id":"live","type":"AAAA","name":"dev.example.com","content":"2001:db8::a","ttl":120,"proxied":false}}\n200';;
+  *)
+    echo GET >> "$LOG"
+    ip=a
+    if [ -e "$LOG.applied" ]; then ip=b; fi
+    printf '{"success":true,"result":[{"id":"live","type":"AAAA","name":"dev.example.com","content":"2001:db8::%s","ttl":120,"proxied":false}]}\n200' "$ip";;
+esac
+"#,
+        );
+        let cf = mock_client(&curl);
+        let cfg = sample_cfg(sample_rec(120, false, None), &curl);
+        let path = dir.join("state.json");
+        let mut pending = Pending::new();
+        let mut run = |ip: &str| {
+            let mut state = State::load(&path, &cfg).unwrap();
+            sync_with_addrs(
+                &cfg,
+                &sample_addr(ip),
+                &mut state,
+                &path,
+                Some(&cf),
+                false,
+                &mut pending,
+            )
+        };
+        assert_eq!(run("2001:db8::a").unchanged, 1);
+        assert_eq!(run("2001:db8::b").failed, 1);
+        assert_eq!(run("2001:db8::a").updated, 1);
+        assert_eq!(run("2001:db8::a").unchanged, 1);
+        assert_eq!(
+            fs::read_to_string(calls).unwrap(),
+            "GET\nGET\nPATCH\nGET\nPATCH\n"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retry_discovers_recreated_zone_before_skipping_earlier_cached_records() {
+        let dir = temp_dir("zone-retry");
+        let (curl, calls) = write_mock_curl(
+            &dir,
+            r#"
+cat >/dev/null
+for url in "$@"; do :; done
+echo "$url" >> "$LOG"
+case "$url" in
+    *"/zones?name="*) printf '{"success":true,"result":[{"name":"example.com","id":"new"}]}\n200'; exit 0;;
+    *"/new/dns_records?"*) name="${url##*name=}" ;;
+    *) exit 1;;
+esac
+printf '{"success":true,"result":[{"id":"%s","type":"AAAA","name":"%s","content":"2001:db8::42","ttl":120,"proxied":false}]}\n200' "$name" "$name"
+"#,
+        );
+        let cf = mock_client(&curl);
+        let mut cfg = sample_cfg(sample_rec(120, false, None), &curl);
+        cfg.zone_id = None;
+        cfg.records.push(RecordConfig {
+            name: "last.example.com".into(),
+            ..cfg.records[0].clone()
+        });
+        let mut state: State = serde_json::from_str(r#"{"zone_name":"example.com","zone_id":"old","records":{"AAAA:dev.example.com":{"record_id":"stale","last_ip":"2001:db8::42","last_ttl":120,"last_proxied":false,"updated_at_unix":1}}}"#).unwrap();
+        let mut pending = Pending::from([(cfg.records[1].state_key(), Refresh::Verify)]);
+        let report = sync_with_addrs(
+            &cfg,
+            &sample_addr("2001:db8::42"),
+            &mut state,
+            &dir.join("state.json"),
+            Some(&cf),
+            false,
+            &mut pending,
+        );
+        assert_eq!(report.failed, 0);
+        assert_eq!(state.zone_id.as_deref(), Some("new"));
+        assert_eq!(state.records.len(), 2);
+        assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 3);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

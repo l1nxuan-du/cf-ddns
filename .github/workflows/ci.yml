@@ -28,3 +28,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Build release binary
         run: cargo build --locked --release
+      - name: Verify installer ACLs with a simulated scheduler
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\tests\windows-acl.ps1

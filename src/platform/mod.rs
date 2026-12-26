@@ -11,12 +11,17 @@ pub enum WatchEvent {
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{list_addresses, start_watcher, WatcherGuard};
+pub use macos::{list_addresses, start_watcher};
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{list_addresses, start_watcher, WatcherGuard};
+pub use linux::{list_addresses, start_watcher};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::WatcherGuard;
 
 #[cfg(windows)]
 mod windows;

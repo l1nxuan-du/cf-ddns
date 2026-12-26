@@ -1,6 +1,7 @@
 /target
 /config.json
 /state.json
+/state.json.lock
 /token
 *.token
 *.local.json

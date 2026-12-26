@@ -1,13 +1,13 @@
+use super::unix::{watch, WatcherGuard};
 use crate::ip::{looks_like_eui64, InterfaceAddr};
 use crate::platform::WatchEvent;
 use std::ffi::CStr;
 use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::ptr;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::Sender;
-use std::thread;
 
 const NETLINK_ROUTE: i32 = 0;
 const RTM_NEWLINK: u16 = 16;
@@ -68,42 +68,6 @@ struct RtAttr {
 struct GetAddrReq {
     hdr: NlMsgHdr,
     msg: IfAddrMsg,
-}
-
-static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn handle_signal(sig: libc::c_int) {
-    let saved_errno = unsafe { *libc::__errno_location() };
-    let fd = SIGNAL_PIPE_WR.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte: u8 = match sig {
-            libc::SIGHUP => b'H',
-            _ => b'Q',
-        };
-        unsafe {
-            let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
-        }
-    }
-    unsafe {
-        *libc::__errno_location() = saved_errno;
-    }
-}
-
-pub struct WatcherGuard {
-    pipe_wr: i32,
-}
-
-impl Drop for WatcherGuard {
-    fn drop(&mut self) {
-        if self.pipe_wr >= 0 {
-            let byte = b'X';
-            unsafe {
-                let _ = libc::write(self.pipe_wr, &byte as *const u8 as *const libc::c_void, 1);
-                SIGNAL_PIPE_WR.store(-1, Ordering::Relaxed);
-                libc::close(self.pipe_wr);
-            }
-        }
-    }
 }
 
 fn align4(n: usize) -> usize {
@@ -336,177 +300,26 @@ pub fn start_watcher(tx: Sender<WatchEvent>) -> Result<WatcherGuard, String> {
         return Err(format!("netlink bind failed: {err}"));
     }
 
-    let mut pipe_fds = [0i32; 2];
-    if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-        unsafe { libc::close(nl_fd) };
-        return Err(format!("pipe() failed: {}", io::Error::last_os_error()));
-    }
-    let pipe_rd = pipe_fds[0];
-    let pipe_wr = pipe_fds[1];
+    watch(unsafe { OwnedFd::from_raw_fd(nl_fd) }, tx, is_network_event)
+}
 
-    unsafe {
-        for fd in [pipe_rd, pipe_wr] {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
+fn is_network_event(buf: &[u8]) -> bool {
+    let total = buf.len();
+    let mut off = 0usize;
+
+    while off + mem::size_of::<NlMsgHdr>() <= total {
+        let hdr = unsafe { ptr::read_unaligned(buf.as_ptr().add(off) as *const NlMsgHdr) };
+        let msg_len = hdr.nlmsg_len as usize;
+        if msg_len < mem::size_of::<NlMsgHdr>() || off + msg_len > total {
+            return true;
         }
-        let wr_fl = libc::fcntl(pipe_wr, libc::F_GETFL);
-        if wr_fl >= 0 {
-            libc::fcntl(pipe_wr, libc::F_SETFL, wr_fl | libc::O_NONBLOCK);
+        if matches!(
+            hdr.nlmsg_type,
+            RTM_NEWADDR | RTM_DELADDR | RTM_NEWLINK | RTM_DELLINK
+        ) {
+            return true;
         }
-        SIGNAL_PIPE_WR.store(pipe_wr, Ordering::Relaxed);
-        libc::signal(libc::SIGHUP, handle_signal as *const () as usize);
-        libc::signal(libc::SIGTERM, handle_signal as *const () as usize);
-        libc::signal(libc::SIGINT, handle_signal as *const () as usize);
+        off += align4(msg_len);
     }
-
-    thread::Builder::new()
-        .name("cf-ddns-netlink".into())
-        .spawn(move || {
-            let mut pfds = [
-                libc::pollfd {
-                    fd: nl_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: pipe_rd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            let mut buf = [0u8; 8192];
-
-            loop {
-                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-                if rc < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    break;
-                }
-
-                if (pfds[1].revents & libc::POLLIN) != 0 {
-                    let mut sig_buf = [0u8; 16];
-                    let n = unsafe {
-                        libc::read(
-                            pipe_rd,
-                            sig_buf.as_mut_ptr() as *mut libc::c_void,
-                            sig_buf.len(),
-                        )
-                    };
-                    if n <= 0 {
-                        break;
-                    }
-                    let mut exit_now = false;
-                    for &b in &sig_buf[..n as usize] {
-                        match b {
-                            b'H' => {
-                                let _ = tx.send(WatchEvent::ForceRefresh);
-                            }
-                            b'Q' => {
-                                let _ = tx.send(WatchEvent::Shutdown);
-                                exit_now = true;
-                            }
-                            _ => {
-                                exit_now = true;
-                            }
-                        }
-                    }
-                    if exit_now {
-                        break;
-                    }
-                }
-
-                if (pfds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
-                    && (pfds[1].revents & libc::POLLIN) == 0
-                {
-                    break;
-                }
-
-                if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
-                    // Drain ENOBUFS from netlink socket if present; otherwise exit loop.
-                    let n = unsafe {
-                        libc::recv(
-                            nl_fd,
-                            buf.as_mut_ptr() as *mut libc::c_void,
-                            buf.len(),
-                            libc::MSG_DONTWAIT,
-                        )
-                    };
-                    if n < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.raw_os_error() == Some(libc::ENOBUFS) {
-                            if tx.send(WatchEvent::NetworkChanged).is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                    break;
-                }
-
-                if (pfds[0].revents & libc::POLLIN) != 0 {
-                    let n = unsafe {
-                        libc::recv(nl_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
-                    };
-                    if n < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        if err.raw_os_error() == Some(libc::ENOBUFS) {
-                            if tx.send(WatchEvent::NetworkChanged).is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-                        break;
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                    let total = n as usize;
-                    let mut off = 0usize;
-                    let mut notify = false;
-                    while off + mem::size_of::<NlMsgHdr>() <= total {
-                        let hdr = unsafe {
-                            ptr::read_unaligned(buf.as_ptr().add(off) as *const NlMsgHdr)
-                        };
-                        let msg_len = hdr.nlmsg_len as usize;
-                        if msg_len < mem::size_of::<NlMsgHdr>() || off + msg_len > total {
-                            break;
-                        }
-                        if matches!(
-                            hdr.nlmsg_type,
-                            RTM_NEWADDR | RTM_DELADDR | RTM_NEWLINK | RTM_DELLINK
-                        ) {
-                            notify = true;
-                        }
-                        off += align4(msg_len);
-                    }
-                    if notify && tx.send(WatchEvent::NetworkChanged).is_err() {
-                        break;
-                    }
-                }
-            }
-
-            unsafe {
-                libc::close(nl_fd);
-                libc::close(pipe_rd);
-            }
-        })
-        .map_err(|e| {
-            unsafe {
-                libc::close(nl_fd);
-                libc::close(pipe_rd);
-                libc::close(pipe_wr);
-                SIGNAL_PIPE_WR.store(-1, Ordering::Relaxed);
-            }
-            format!("failed to spawn netlink watcher thread: {e}")
-        })?;
-
-    Ok(WatcherGuard { pipe_wr })
+    false
 }

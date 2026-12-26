@@ -1,12 +1,12 @@
+use super::unix::{watch, WatcherGuard};
 use crate::ip::{looks_like_eui64, InterfaceAddr};
 use crate::platform::WatchEvent;
 use std::ffi::CStr;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::ptr;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::Sender;
-use std::thread;
 
 // Verified against macOS SDK <netinet6/in6_var.h> & <net/route.h>
 const SIOCGIFAFLAG_IN6: libc::c_ulong = 0xc120_6949;
@@ -29,42 +29,6 @@ const RTM_IFINFO: u8 = 0x0e;
 struct In6Ifreq {
     ifr_name: [u8; 16],
     ifr_ifru: [u8; 272],
-}
-
-static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn handle_signal(sig: libc::c_int) {
-    let saved_errno = unsafe { *libc::__error() };
-    let fd = SIGNAL_PIPE_WR.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte: u8 = match sig {
-            libc::SIGHUP => b'H',
-            _ => b'Q',
-        };
-        unsafe {
-            let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
-        }
-    }
-    unsafe {
-        *libc::__error() = saved_errno;
-    }
-}
-
-pub struct WatcherGuard {
-    pipe_wr: i32,
-}
-
-impl Drop for WatcherGuard {
-    fn drop(&mut self) {
-        if self.pipe_wr >= 0 {
-            let byte = b'X';
-            unsafe {
-                let _ = libc::write(self.pipe_wr, &byte as *const u8 as *const libc::c_void, 1);
-                SIGNAL_PIPE_WR.store(-1, Ordering::Relaxed);
-                libc::close(self.pipe_wr);
-            }
-        }
-    }
 }
 
 pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
@@ -241,139 +205,7 @@ pub fn start_watcher(tx: Sender<WatchEvent>) -> Result<WatcherGuard, String> {
         ));
     }
 
-    let mut pipe_fds = [0i32; 2];
-    if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-        unsafe { libc::close(route_fd) };
-        return Err(format!("pipe() failed: {}", io::Error::last_os_error()));
-    }
-    let pipe_rd = pipe_fds[0];
-    let pipe_wr = pipe_fds[1];
-
-    unsafe {
-        for fd in [route_fd, pipe_rd, pipe_wr] {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
-        }
-        let wr_fl = libc::fcntl(pipe_wr, libc::F_GETFL);
-        if wr_fl >= 0 {
-            libc::fcntl(pipe_wr, libc::F_SETFL, wr_fl | libc::O_NONBLOCK);
-        }
-        SIGNAL_PIPE_WR.store(pipe_wr, Ordering::Relaxed);
-        libc::signal(libc::SIGHUP, handle_signal as *const () as usize);
-        libc::signal(libc::SIGTERM, handle_signal as *const () as usize);
-        libc::signal(libc::SIGINT, handle_signal as *const () as usize);
-    }
-
-    thread::Builder::new()
-        .name("cf-ddns-route".into())
-        .spawn(move || {
-            let mut pfds = [
-                libc::pollfd {
-                    fd: route_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: pipe_rd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            let mut buf = [0u8; 4096];
-
-            loop {
-                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-                if rc < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    break;
-                }
-
-                if (pfds[1].revents & libc::POLLIN) != 0 {
-                    let mut sig_buf = [0u8; 16];
-                    let n = unsafe {
-                        libc::read(
-                            pipe_rd,
-                            sig_buf.as_mut_ptr() as *mut libc::c_void,
-                            sig_buf.len(),
-                        )
-                    };
-                    if n <= 0 {
-                        break;
-                    }
-                    let mut exit_now = false;
-                    for &b in &sig_buf[..n as usize] {
-                        match b {
-                            b'H' => {
-                                let _ = tx.send(WatchEvent::ForceRefresh);
-                            }
-                            b'Q' => {
-                                let _ = tx.send(WatchEvent::Shutdown);
-                                exit_now = true;
-                            }
-                            _ => {
-                                exit_now = true;
-                            }
-                        }
-                    }
-                    if exit_now {
-                        break;
-                    }
-                }
-
-                if (pfds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
-                    && (pfds[1].revents & libc::POLLIN) == 0
-                {
-                    break;
-                }
-
-                if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
-                    break;
-                }
-
-                if (pfds[0].revents & libc::POLLIN) != 0 {
-                    let n = unsafe {
-                        libc::read(route_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    if n < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        break;
-                    }
-                    if n >= 4 {
-                        let rtm_type = buf[3];
-                        if matches!(rtm_type, RTM_NEWADDR | RTM_DELADDR | RTM_IFINFO)
-                            && tx.send(WatchEvent::NetworkChanged).is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            unsafe {
-                libc::close(route_fd);
-                libc::close(pipe_rd);
-            }
-        })
-        .map_err(|e| {
-            unsafe {
-                libc::close(route_fd);
-                libc::close(pipe_rd);
-                libc::close(pipe_wr);
-                SIGNAL_PIPE_WR.store(-1, Ordering::Relaxed);
-            }
-            format!("failed to spawn route watcher thread: {e}")
-        })?;
-
-    Ok(WatcherGuard { pipe_wr })
+    watch(unsafe { OwnedFd::from_raw_fd(route_fd) }, tx, |buf| {
+        buf.len() >= 4 && matches!(buf[3], RTM_NEWADDR | RTM_DELADDR | RTM_IFINFO)
+    })
 }

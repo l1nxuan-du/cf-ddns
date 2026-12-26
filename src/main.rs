@@ -19,7 +19,7 @@ fn print_usage() {
 USAGE:
   cf-ddns watch  [-c|--config <path>] [--log-file <path>]
   cf-ddns sync   [-c|--config <path>] [--dry-run] [--force]
-  cf-ddns status [-c|--config <path>] [--remote]
+  cf-ddns status [-c|--config <path>] [--remote [--check]]
   cf-ddns interfaces
 
 OPTIONS:
@@ -28,6 +28,7 @@ OPTIONS:
   --dry-run             Detect IPs and print planned updates without calling Cloudflare
   --force               Force update even if IP and config match local state cache
   --remote              Read-only verify current DNS records on Cloudflare (for status)
+  --check               With status --remote, exit 3 for drift, missing records or no eligible IP
   -h, --help            Show this help message",
         env!("CARGO_PKG_VERSION"),
         default_config_path().display()
@@ -47,6 +48,7 @@ fn main() -> ExitCode {
     let mut dry_run = false;
     let mut force = false;
     let mut remote = false;
+    let mut check = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -70,6 +72,7 @@ fn main() -> ExitCode {
             "--dry-run" => dry_run = true,
             "--force" => force = true,
             "--remote" => remote = true,
+            "--check" => check = true,
             "-h" | "--help" => {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -95,11 +98,9 @@ fn main() -> ExitCode {
         eprintln!("error: --log-file is only supported by `watch`");
         return ExitCode::from(2);
     }
-    if let Some(ref lf) = log_file {
-        if let Err(e) = engine::init_log_file(lf) {
-            eprintln!("error: {e}");
-            return ExitCode::FAILURE;
-        }
+    if check && !remote {
+        eprintln!("error: --check requires status --remote");
+        return ExitCode::from(2);
     }
 
     if cmd == "interfaces" {
@@ -121,17 +122,16 @@ fn main() -> ExitCode {
         }
     };
 
-    if cmd == "watch" && log_file.is_none() {
-        if let Some(cfg_log) = cfg.resolve_log_path(&cfg_path) {
-            if let Err(e) = engine::init_log_file(&cfg_log) {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
+    if cmd != "watch" {
+        let configured_log = cfg.resolve_log_path(&cfg_path);
+        if let Err(e) = cfg.validate_paths(&cfg_path, configured_log.as_deref()) {
+            engine::log_error(&e);
+            return ExitCode::FAILURE;
         }
     }
 
     let result = match cmd {
-        "watch" => engine::run_watch(&cfg, &cfg_path),
+        "watch" => engine::run_watch(cfg, &cfg_path, log_file.as_deref()),
         "sync" => engine::run_sync(&cfg, &cfg_path, dry_run, force).and_then(|r| {
             if r.failed > 0 {
                 Err(format!("{} record(s) failed to sync", r.failed))
@@ -139,7 +139,11 @@ fn main() -> ExitCode {
                 Ok(())
             }
         }),
-        "status" => engine::run_status(&cfg, &cfg_path, remote),
+        "status" => match engine::run_status(&cfg, &cfg_path, remote) {
+            Ok(false) if check => return ExitCode::from(3),
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        },
         other => {
             eprintln!("error: unknown subcommand `{other}`");
             print_usage();
