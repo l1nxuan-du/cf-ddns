@@ -130,20 +130,10 @@ pub fn select_address(addrs: &[InterfaceAddr], rec: &RecordConfig) -> Option<IpA
                 && !a.is_detached
                 && !a.is_anycast
         })
-        .filter(|a| !rec.exclude_temporary || !a.is_temporary)
+        .filter(|a| !a.is_temporary)
         .map(|a| {
-            let tier = if a.is_temporary {
-                4
-            } else if a.is_permanent {
+            let tier = if a.is_permanent {
                 0
-            } else if rec.prefer_eui64 {
-                if a.is_eui64 {
-                    1
-                } else if a.is_secured {
-                    2
-                } else {
-                    3
-                }
             } else if a.is_secured {
                 1
             } else if a.is_eui64 {
@@ -197,8 +187,6 @@ mod tests {
             interface: iface.into(),
             ttl: 120,
             proxied: false,
-            exclude_temporary: true,
-            prefer_eui64: false,
             comment: None,
         }
     }
@@ -213,20 +201,50 @@ mod tests {
         secured.is_secured = true;
         let mut dynamic_eui = mk_v6("en0", "2400:cb00:100:200:0200:5eff:fe00:0001");
         dynamic_eui.is_dynamic = true;
+        let mut permanent = mk_v6("en0", "2400:cb00:100:200::9");
+        permanent.is_permanent = true;
 
-        let addrs = vec![
-            link_local,
-            ula_tun,
-            temp,
-            dynamic_eui.clone(),
-            secured.clone(),
-        ];
         let rec = mk_rec("en0");
-        assert_eq!(select_address(&addrs, &rec), Some(secured.ip));
-
-        let mut rec_eui = mk_rec("en0");
-        rec_eui.prefer_eui64 = true;
-        assert_eq!(select_address(&addrs, &rec_eui), Some(dynamic_eui.ip));
+        assert_eq!(select_address(&[temp.clone()], &rec), None);
+        assert_eq!(
+            select_address(
+                &[
+                    link_local.clone(),
+                    ula_tun.clone(),
+                    temp.clone(),
+                    dynamic_eui.clone(),
+                ],
+                &rec
+            ),
+            Some(dynamic_eui.ip)
+        );
+        assert_eq!(
+            select_address(
+                &[
+                    link_local.clone(),
+                    ula_tun.clone(),
+                    temp.clone(),
+                    dynamic_eui.clone(),
+                    secured.clone(),
+                ],
+                &rec
+            ),
+            Some(secured.ip)
+        );
+        assert_eq!(
+            select_address(
+                &[
+                    link_local,
+                    ula_tun,
+                    temp,
+                    dynamic_eui,
+                    secured,
+                    permanent.clone()
+                ],
+                &rec
+            ),
+            Some(permanent.ip)
+        );
     }
 
     #[test]
@@ -253,8 +271,7 @@ mod tests {
         new_linux.is_dynamic = true;
         new_linux.preferred_lifetime = Some(7_200);
         new_linux.created_at = Some(2_000);
-        let mut rec = mk_rec("ens18");
-        rec.prefer_eui64 = true;
+        let rec = mk_rec("ens18");
         assert_eq!(
             select_address(&[old_linux, new_linux.clone()], &rec),
             Some(new_linux.ip)

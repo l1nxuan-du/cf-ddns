@@ -18,18 +18,21 @@ fn print_usage() {
 
 USAGE:
   cf-ddns watch  [-c|--config <path>] [--log-file <path>]
-  cf-ddns sync   [-c|--config <path>] [--dry-run] [--force]
-  cf-ddns status [-c|--config <path>] [--remote [--check]]
+  cf-ddns sync   [-c|--config <path>] [--force]
+  cf-ddns status [-c|--config <path>]
   cf-ddns interfaces
 
 OPTIONS:
   -c, --config <path>   Path to JSON config (default: {})
   --log-file <path>     Append logs to file instead of stderr (for watch)
-  --dry-run             Detect IPs and print planned updates without calling Cloudflare
-  --force               Force update even if IP and config match local state cache
-  --remote              Read-only verify current DNS records on Cloudflare (for status)
-  --check               With status --remote, exit 3 for drift, missing records or no eligible IP
-  -h, --help            Show this help message",
+  --force               Write eligible records even if remote already matches
+  -h, --help            Show this help message
+
+STATUS EXIT CODES:
+  0  All records match Cloudflare
+  3  Drift, missing records, or no eligible IP
+  1  Runtime or remote query error
+  2  Invalid arguments",
         env!("CARGO_PKG_VERSION"),
         default_config_path().display()
     );
@@ -45,10 +48,7 @@ fn main() -> ExitCode {
     let cmd = args[0].as_str();
     let mut config_path: Option<PathBuf> = None;
     let mut log_file: Option<PathBuf> = None;
-    let mut dry_run = false;
     let mut force = false;
-    let mut remote = false;
-    let mut check = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -69,10 +69,7 @@ fn main() -> ExitCode {
                 }
                 log_file = Some(expand_tilde(&args[i]));
             }
-            "--dry-run" => dry_run = true,
             "--force" => force = true,
-            "--remote" => remote = true,
-            "--check" => check = true,
             "-h" | "--help" => {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -86,20 +83,12 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    if cmd != "sync" && (dry_run || force) {
-        eprintln!("error: --dry-run and --force are only supported by `sync`");
-        return ExitCode::from(2);
-    }
-    if cmd != "status" && remote {
-        eprintln!("error: --remote is only supported by `status`");
+    if cmd != "sync" && force {
+        eprintln!("error: --force is only supported by `sync`");
         return ExitCode::from(2);
     }
     if cmd != "watch" && log_file.is_some() {
         eprintln!("error: --log-file is only supported by `watch`");
-        return ExitCode::from(2);
-    }
-    if check && !remote {
-        eprintln!("error: --check requires status --remote");
         return ExitCode::from(2);
     }
 
@@ -132,16 +121,16 @@ fn main() -> ExitCode {
 
     let result = match cmd {
         "watch" => engine::run_watch(cfg, &cfg_path, log_file.as_deref()),
-        "sync" => engine::run_sync(&cfg, &cfg_path, dry_run, force).and_then(|r| {
+        "sync" => engine::run_sync(&cfg, &cfg_path, force).and_then(|r| {
             if r.failed > 0 {
                 Err(format!("{} record(s) failed to sync", r.failed))
             } else {
                 Ok(())
             }
         }),
-        "status" => match engine::run_status(&cfg, &cfg_path, remote) {
-            Ok(false) if check => return ExitCode::from(3),
-            Ok(_) => Ok(()),
+        "status" => match engine::run_status(&cfg, &cfg_path) {
+            Ok(false) => return ExitCode::from(3),
+            Ok(true) => Ok(()),
             Err(e) => Err(e),
         },
         other => {

@@ -21,16 +21,8 @@ impl RecordType {
     }
 }
 
-fn default_debounce_ms() -> u64 {
-    2000
-}
-
 fn default_ttl() -> u32 {
     120
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -45,10 +37,6 @@ pub struct RecordConfig {
     pub ttl: u32,
     #[serde(default)]
     pub proxied: bool,
-    #[serde(default = "default_true")]
-    pub exclude_temporary: bool,
-    #[serde(default)]
-    pub prefer_eui64: bool,
     #[serde(default)]
     pub comment: Option<String>,
 }
@@ -103,8 +91,6 @@ pub struct Config {
     pub state_file: Option<String>,
     #[serde(default)]
     pub log_file: Option<String>,
-    #[serde(default = "default_debounce_ms")]
-    pub debounce_ms: u64,
     #[serde(default)]
     pub curl_path: Option<String>,
     #[serde(default)]
@@ -520,7 +506,6 @@ mod tests {
             api_token_file: None,
             state_file: None,
             log_file: None,
-            debounce_ms: 2000,
             curl_path: None,
             curl_extra_args: vec![],
             records: vec![RecordConfig {
@@ -530,8 +515,6 @@ mod tests {
                 interface: "en0".into(),
                 ttl: 120,
                 proxied: false,
-                exclude_temporary: true,
-                prefer_eui64: false,
                 comment: None,
             }],
         }
