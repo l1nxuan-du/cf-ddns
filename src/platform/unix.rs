@@ -104,7 +104,7 @@ pub(super) fn watch(
                             let _ = tx.send(WatchEvent::Shutdown);
                             return;
                         }
-                        if sig == b'H' && tx.send(WatchEvent::ForceRefresh).is_err() {
+                        if sig == b'H' && tx.send(WatchEvent::Reload).is_err() {
                             return;
                         }
                     }

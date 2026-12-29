@@ -4,12 +4,11 @@ mod engine;
 mod ip;
 mod platform;
 
-use config::{default_config_path, expand_tilde, Config};
+use config::{default_config_path, expand_tilde};
 use ip::{is_global_unicast_v4, is_global_unicast_v6};
 use platform::list_addresses;
 use std::env;
 use std::net::IpAddr;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn print_usage() {
@@ -17,59 +16,42 @@ fn print_usage() {
         "cf-ddns {} - Event-driven, zero-polling Cloudflare DDNS
 
 USAGE:
-  cf-ddns watch  [-c|--config <path>] [--log-file <path>]
-  cf-ddns sync   [-c|--config <path>] [--force]
-  cf-ddns status [-c|--config <path>]
+  cf-ddns watch [-c|--config <path>] [--log-file <path>]
   cf-ddns interfaces
+
+  watch       Check Cloudflare on startup and update DNS as addresses change
+  interfaces  List local addresses and interface names
 
 OPTIONS:
   -c, --config <path>   Path to JSON config (default: {})
-  --log-file <path>     Append logs to file instead of stderr (for watch)
-  --force               Write eligible records even if remote already matches
-  -h, --help            Show this help message
-
-STATUS EXIT CODES:
-  0  All records match Cloudflare
-  3  Drift, missing records, or no eligible IP
-  1  Runtime or remote query error
-  2  Invalid arguments",
+  --log-file <path>     Append logs to file instead of stderr
+  -h, --help            Show this help message",
         env!("CARGO_PKG_VERSION"),
         default_config_path().display()
     );
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        print_usage();
-        return ExitCode::SUCCESS;
-    }
-
-    let cmd = args[0].as_str();
-    let mut config_path: Option<PathBuf> = None;
-    let mut log_file: Option<PathBuf> = None;
-    let mut force = false;
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-c" | "--config" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("error: --config requires a path");
-                    return ExitCode::from(2);
-                }
-                config_path = Some(expand_tilde(&args[i]));
-            }
-            "--log-file" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("error: --log-file requires a path");
-                    return ExitCode::from(2);
-                }
-                log_file = Some(expand_tilde(&args[i]));
-            }
-            "--force" => force = true,
+    let mut args = env::args().skip(1);
+    let watch = match args.next().as_deref() {
+        None | Some("-h" | "--help" | "help") => {
+            print_usage();
+            return ExitCode::SUCCESS;
+        }
+        Some("watch") => true,
+        Some("interfaces") => false,
+        Some(other) => {
+            eprintln!("error: unknown subcommand `{other}`");
+            print_usage();
+            return ExitCode::from(2);
+        }
+    };
+    let mut config = None;
+    let mut log_file = None;
+    while let Some(arg) = args.next() {
+        let option = match arg.as_str() {
+            "-c" | "--config" if watch => &mut config,
+            "--log-file" if watch => &mut log_file,
             "-h" | "--help" => {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -79,67 +61,22 @@ fn main() -> ExitCode {
                 print_usage();
                 return ExitCode::from(2);
             }
-        }
-        i += 1;
-    }
-
-    if cmd != "sync" && force {
-        eprintln!("error: --force is only supported by `sync`");
-        return ExitCode::from(2);
-    }
-    if cmd != "watch" && log_file.is_some() {
-        eprintln!("error: --log-file is only supported by `watch`");
-        return ExitCode::from(2);
-    }
-
-    if cmd == "interfaces" {
-        return match run_interfaces() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::FAILURE
-            }
         };
-    }
-
-    let cfg_path = config_path.unwrap_or_else(default_config_path);
-    let cfg = match Config::load(&cfg_path) {
-        Ok(c) => c,
-        Err(e) => {
-            engine::log_error(&e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if cmd != "watch" {
-        let configured_log = cfg.resolve_log_path(&cfg_path);
-        if let Err(e) = cfg.validate_paths(&cfg_path, configured_log.as_deref()) {
-            engine::log_error(&e);
-            return ExitCode::FAILURE;
-        }
-    }
-
-    let result = match cmd {
-        "watch" => engine::run_watch(cfg, &cfg_path, log_file.as_deref()),
-        "sync" => engine::run_sync(&cfg, &cfg_path, force).and_then(|r| {
-            if r.failed > 0 {
-                Err(format!("{} record(s) failed to sync", r.failed))
-            } else {
-                Ok(())
-            }
-        }),
-        "status" => match engine::run_status(&cfg, &cfg_path) {
-            Ok(false) => return ExitCode::from(3),
-            Ok(true) => Ok(()),
-            Err(e) => Err(e),
-        },
-        other => {
-            eprintln!("error: unknown subcommand `{other}`");
-            print_usage();
+        let Some(path) = args.next() else {
+            eprintln!("error: {arg} requires a path");
             return ExitCode::from(2);
-        }
-    };
+        };
+        *option = Some(expand_tilde(&path));
+    }
 
+    let result = if watch {
+        engine::run_watch(
+            &config.unwrap_or_else(default_config_path),
+            log_file.as_deref(),
+        )
+    } else {
+        run_interfaces()
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
