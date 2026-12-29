@@ -863,7 +863,8 @@ fi
         lock.try_lock().unwrap();
         start_once(&path, "2001:db8::42");
         assert!(!calls.exists());
-        drop(lock);
+        // Parallel tests can briefly inherit this descriptor before exec on Linux.
+        lock.unlock().unwrap();
         start_once(&path, "2001:db8::42");
         assert_eq!(fs::read_to_string(calls).unwrap(), "GET\nPOST\n");
         fs::remove_dir_all(dir).unwrap();
