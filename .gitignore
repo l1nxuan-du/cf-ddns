@@ -1,8 +1,10 @@
 /target
 /config.json
+/config.json.lock
 /state.json
 /state.json.lock
 /token
 *.token
 *.local.json
 .DS_Store
+/ISSUES.md

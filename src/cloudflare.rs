@@ -3,6 +3,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::io::Write;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 const CF_API_BASE: &str = "https://api.cloudflare.com/client/v4";
@@ -10,7 +11,7 @@ const CF_API_BASE: &str = "https://api.cloudflare.com/client/v4";
 #[derive(Clone)]
 pub struct CloudflareClient {
     api_token: String,
-    curl_bin: String,
+    curl_bin: PathBuf,
     extra_args: Vec<String>,
 }
 
@@ -67,6 +68,7 @@ struct CfZone {
 #[derive(Debug)]
 pub struct ApiError {
     pub status: u16,
+    pub retry_after: Option<u32>,
     pub message: String,
 }
 
@@ -81,7 +83,7 @@ impl std::fmt::Display for ApiError {
 }
 
 impl CloudflareClient {
-    pub fn new(api_token: String, curl_bin: String, extra_args: Vec<String>) -> Self {
+    pub fn new(api_token: String, curl_bin: PathBuf, extra_args: Vec<String>) -> Self {
         Self {
             api_token,
             curl_bin,
@@ -140,6 +142,7 @@ impl CloudflareClient {
         let env: CfEnvelope<CfDnsRecord> = self.request("POST", &url, Some(&body))?;
         env.result.ok_or_else(|| ApiError {
             status: 500,
+            retry_after: None,
             message: "Cloudflare create_record returned empty result".into(),
         })
     }
@@ -160,6 +163,7 @@ impl CloudflareClient {
         let env: CfEnvelope<CfDnsRecord> = self.request("PATCH", &url, Some(&body))?;
         env.result.ok_or_else(|| ApiError {
             status: 500,
+            retry_after: None,
             message: "Cloudflare patch_record returned empty result".into(),
         })
     }
@@ -194,6 +198,8 @@ impl CloudflareClient {
             .arg(method)
             .arg("-H")
             .arg("Content-Type: application/json")
+            .arg("--dump-header")
+            .arg("-")
             .arg("-w")
             .arg("\n%{http_code}")
             .arg("-K")
@@ -214,7 +220,8 @@ impl CloudflareClient {
 
         let mut child = cmd.spawn().map_err(|e| ApiError {
             status: 0,
-            message: format!("failed to spawn `{}`: {e}", self.curl_bin),
+            retry_after: None,
+            message: format!("failed to spawn `{}`: {e}", self.curl_bin.display()),
         })?;
 
         if let Some(mut stdin) = child.stdin.take() {
@@ -224,23 +231,26 @@ impl CloudflareClient {
 
         let output = child.wait_with_output().map_err(|e| ApiError {
             status: 0,
+            retry_after: None,
             message: format!("failed waiting for curl: {e}"),
         })?;
 
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let (raw, status_str) = stdout.rsplit_once('\n').unwrap_or(("", &stdout));
+        let status = status_str.trim().parse().unwrap_or(0);
+        let (json_body, retry_after) = split_headers(raw);
         if !output.status.success() {
             // Verbose/trace output can include credentials (even split over lines).
-            return Err(invalid(&format!("curl failed with {}", output.status)));
+            return Err(ApiError {
+                status,
+                retry_after,
+                message: format!("curl failed with {}", output.status),
+            });
         }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let (json_body, status_str) = match stdout.rsplit_once('\n') {
-            Some((b, s)) => (b.trim(), s.trim()),
-            None => ("", stdout.trim()),
-        };
-        let status: u16 = status_str.parse().unwrap_or(0);
 
         let parsed: CfEnvelope<T> = serde_json::from_str(json_body).map_err(|e| ApiError {
             status,
+            retry_after,
             message: format!("invalid Cloudflare JSON response ({e})"),
         })?;
 
@@ -263,6 +273,7 @@ impl CloudflareClient {
             };
             return Err(ApiError {
                 status,
+                retry_after,
                 message: detail,
             });
         }
@@ -271,9 +282,34 @@ impl CloudflareClient {
     }
 }
 
+// curl may emit CONNECT and 1xx headers first. Only the final response's
+// Retry-After applies. Cloudflare reports the delay in seconds.
+fn split_headers(mut raw: &str) -> (&str, Option<u32>) {
+    let mut delay = None;
+    while raw.starts_with("HTTP/") {
+        let Some((headers, body)) = raw
+            .split_once("\r\n\r\n")
+            .or_else(|| raw.split_once("\n\n"))
+        else {
+            break;
+        };
+        delay = headers.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("retry-after") {
+                value.trim().parse().ok()
+            } else {
+                None
+            }
+        });
+        raw = body;
+    }
+    (raw.trim(), delay)
+}
+
 fn invalid(message: &str) -> ApiError {
     ApiError {
         status: 0,
+        retry_after: None,
         message: message.into(),
     }
 }
@@ -337,6 +373,23 @@ fn url_encode(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takes_retry_after_only_from_the_last_response() {
+        let proxy = "HTTP/1.1 200 Connection established\r\nRetry-After: 5\r\n\r\n";
+        assert_eq!(
+            split_headers(&format!("{proxy}HTTP/2 429\r\nretry-after: 60\r\n\r\n{{}}")),
+            ("{}", Some(60))
+        );
+        assert_eq!(
+            split_headers(&format!("{proxy}HTTP/2 200\r\n\r\n{{}}")),
+            ("{}", None)
+        );
+        assert_eq!(
+            split_headers("HTTP/1.1 429\nRetry-After: invalid\n\nerror"),
+            ("error", None)
+        );
+    }
 
     #[test]
     fn encodes_query_and_path_values() {

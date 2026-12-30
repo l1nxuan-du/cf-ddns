@@ -5,7 +5,6 @@ REPO_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 BIN_SRC="${1:-$REPO_DIR/target/release/cf-ddns}"
 BIN_DST="/usr/local/bin/cf-ddns"
 CFG_DIR="/etc/cf-ddns"
-STATE_DIR="/var/lib/cf-ddns"
 UNIT_SRC="$REPO_DIR/deploy/linux/cf-ddns.service"
 UNIT_DST="/etc/systemd/system/cf-ddns.service"
 
@@ -19,12 +18,12 @@ if [[ ! -x "$BIN_SRC" ]]; then
   exit 1
 fi
 
-install -d -m 700 "$CFG_DIR" "$STATE_DIR"
+install -d -m 700 "$CFG_DIR"
 install -m 755 "$BIN_SRC" "$BIN_DST"
 install -m 644 "$UNIT_SRC" "$UNIT_DST"
 
 if [[ ! -f "$CFG_DIR/config.json" ]]; then
-  echo "Created directories. Now write $CFG_DIR/config.json (chmod 600), then run:"
+  echo "Created configuration directory. Now write $CFG_DIR/config.json (chmod 600), then run:"
   echo "  systemctl daemon-reload && systemctl enable --now cf-ddns"
   exit 0
 fi

@@ -32,3 +32,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: .\tests\windows-acl.ps1
+      - name: Check Unix uninstall failure handling
+        if: runner.os != 'Windows'
+        run: bash tests/uninstall.sh
+      - name: Check Windows uninstall failure handling
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\tests\windows-uninstall.ps1

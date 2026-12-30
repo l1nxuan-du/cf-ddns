@@ -5,16 +5,19 @@ LABEL="local.cf-ddns"
 PLIST_PATH="$HOME/Library/LaunchAgents/local.cf-ddns.plist"
 BIN_DST="$HOME/.local/bin/cf-ddns"
 UID_NUM="$(id -u)"
+target="gui/${UID_NUM}/${LABEL}"
 
-launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
-
-if [[ -f "$PLIST_PATH" ]]; then
-  rm -f "$PLIST_PATH"
+if launchctl print "$target" >/dev/null 2>&1; then
+  launchctl bootout "$target"
+else
+  status=$?
+  # launchctl error 113: Could not find specified service.
+  if [[ "$status" -ne 113 ]]; then
+    echo "error: cannot query $target (launchctl status $status); keeping files" >&2
+    exit "$status"
+  fi
 fi
 
-if [[ -f "$BIN_DST" ]]; then
-  rm -f "$BIN_DST"
-fi
-
-echo "Stopped and removed ${LABEL} LaunchAgent and binary."
-echo "Config and token in ~/.config/cf-ddns were preserved."
+rm -f "$PLIST_PATH" "$BIN_DST"
+echo "Removed ${LABEL} LaunchAgent and binary."
+echo "Config, credentials, lock files and any legacy cache were preserved."

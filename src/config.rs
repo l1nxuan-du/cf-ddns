@@ -1,9 +1,8 @@
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde::{de::IgnoredAny, Deserialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 pub enum RecordType {
     #[default]
     #[serde(rename = "AAAA")]
@@ -26,6 +25,7 @@ fn default_ttl() -> u32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecordConfig {
     pub name: String,
     #[serde(default)]
@@ -39,6 +39,11 @@ pub struct RecordConfig {
     pub proxied: bool,
     #[serde(default)]
     pub comment: Option<String>,
+    // Accept only the documented legacy fields, in their original locations.
+    #[serde(default)]
+    pub exclude_temporary: IgnoredAny,
+    #[serde(default)]
+    pub prefer_eui64: IgnoredAny,
 }
 
 impl RecordConfig {
@@ -48,23 +53,6 @@ impl RecordConfig {
             self.record_type.as_str(),
             self.name.trim_end_matches('.').to_ascii_lowercase()
         )
-    }
-
-    pub fn matches(
-        &self,
-        ip: &str,
-        content: &str,
-        ttl: Option<u32>,
-        proxied: Option<bool>,
-        comment: Option<&str>,
-    ) -> bool {
-        (ip == content
-            || ip
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|addr| Ok(addr) == content.parse()))
-            && ttl == Some(self.effective_ttl())
-            && proxied == Some(self.proxied)
-            && (self.comment.is_none() || self.comment.as_deref() == comment)
     }
 
     /// Cloudflare forces TTL to 1 (Auto) for proxied records.
@@ -78,6 +66,7 @@ impl RecordConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub zone: Option<String>,
@@ -88,7 +77,9 @@ pub struct Config {
     #[serde(default)]
     pub api_token_file: Option<String>,
     #[serde(default)]
-    pub state_file: Option<String>,
+    pub state_file: IgnoredAny,
+    #[serde(default)]
+    pub debounce_ms: IgnoredAny,
     #[serde(default)]
     pub log_file: Option<String>,
     #[serde(default)]
@@ -102,9 +93,23 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
-        let cfg: Config = serde_json::from_str(&raw)
+        let mut cfg: Config = serde_json::from_str(&raw)
             .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
         cfg.validate()?;
+        // Compare effective settings on reload, including Cloudflare's Auto TTL.
+        cfg.zone_id = cfg.zone_id().map(str::to_owned);
+        cfg.zone = if cfg.zone_id.is_some() {
+            None
+        } else {
+            cfg.zone
+                .map(|z| z.trim().trim_end_matches('.').to_ascii_lowercase())
+        };
+        for rec in &mut cfg.records {
+            rec.name = rec.name.trim_end_matches('.').to_ascii_lowercase();
+            rec.ttl = rec.effective_ttl();
+            #[cfg(windows)]
+            rec.interface.make_ascii_lowercase();
+        }
         Ok(cfg)
     }
 
@@ -112,7 +117,7 @@ impl Config {
         let has_zone = self
             .zone
             .as_deref()
-            .map(|s| !s.trim().is_empty())
+            .map(|s| !s.trim().trim_end_matches('.').is_empty())
             .unwrap_or(false);
         if !has_zone && self.zone_id().is_none() {
             return Err("config must specify either `zone` or `zone_id`".into());
@@ -157,13 +162,14 @@ impl Config {
             .filter(|s| !s.is_empty())
     }
 
-    pub fn validate_paths(&self, config: &Path, log: Option<&Path>) -> Result<(), String> {
-        let state = self.resolve_state_path(config);
-        let mut paths = vec![
-            ("config", config.to_owned()),
-            ("state_file", state.clone()),
-            ("state lock", lock_path(&state)),
-        ];
+    pub fn validate_paths(&self, config: &Path, log: Option<&Path>) -> Result<PathBuf, String> {
+        // Resolve symlinks before adding the suffix so aliases share one lock.
+        let lock = lock_path(config)?;
+        let mut paths = vec![("config", config.to_owned()), ("watch lock", lock.clone())];
+        let executable = self.curl_bin(config);
+        if has_directory(&executable) {
+            paths.push(("curl_path", executable));
+        }
         if let Some(token) = self
             .api_token_file
             .as_deref()
@@ -191,7 +197,7 @@ impl Config {
             }
             seen.push((label, canonical, id));
         }
-        Ok(())
+        Ok(lock)
     }
 
     pub fn resolve_api_token(&self, config_path: &Path) -> Result<String, String> {
@@ -235,18 +241,6 @@ impl Config {
         Ok(token)
     }
 
-    pub fn resolve_state_path(&self, config_path: &Path) -> PathBuf {
-        if let Some(ref s) = self.state_file {
-            if !s.trim().is_empty() {
-                return resolve_path(s.trim(), config_path);
-            }
-        }
-        config_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("state.json")
-    }
-
     pub fn resolve_log_path(&self, config_path: &Path) -> Option<PathBuf> {
         self.log_file
             .as_deref()
@@ -255,143 +249,30 @@ impl Config {
             .map(|s| resolve_path(s, config_path))
     }
 
-    pub fn curl_bin(&self) -> &str {
-        if let Some(ref p) = self.curl_path {
-            if !p.trim().is_empty() {
-                return p.trim();
-            }
-        }
-        if cfg!(windows) {
-            "curl.exe"
-        } else {
-            "curl"
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RecordState {
-    pub record_id: String,
-    #[serde(default)]
-    pub pinned: bool,
-    pub last_ip: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_ttl: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_proxied: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_comment: Option<String>,
-    pub updated_at_unix: u64,
-}
-
-impl RecordState {
-    /// Returns true only when the cached record ID, IP, and configured record attributes match.
-    /// Old cache entries missing `last_ttl` or `last_proxied` return false so they reconcile once.
-    /// When `rec.comment` is omitted (`None`), remote comments are preserved and not compared.
-    pub fn matches_record(&self, ip_str: &str, rec: &RecordConfig) -> bool {
-        !self.record_id.is_empty()
-            && self.pinned == rec.record_id.is_some()
-            && rec
-                .record_id
-                .as_ref()
-                .is_none_or(|id| id == &self.record_id)
-            && rec.matches(
-                ip_str,
-                &self.last_ip,
-                self.last_ttl,
-                self.last_proxied,
-                self.last_comment.as_deref(),
-            )
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct State {
-    #[serde(default)]
-    pub zone_name: Option<String>,
-    #[serde(default)]
-    pub zone_id: Option<String>,
-    #[serde(default)]
-    pub records: BTreeMap<String, RecordState>,
-}
-
-impl State {
-    pub fn load(path: &Path, cfg: &Config) -> Result<Self, String> {
-        let mut state: Self = match fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw)
-                .map_err(|e| format!("invalid state {}: {e}", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(e) => return Err(format!("cannot read state {}: {e}", path.display())),
-        };
-        let name = cfg
-            .zone
+    pub fn curl_bin(&self, config: &Path) -> PathBuf {
+        match self
+            .curl_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
-        let same_zone = match cfg.zone_id() {
-            Some(id) => state.zone_id.as_deref() == Some(id),
-            None => {
-                state.zone_name == name && state.zone_id.as_deref().is_some_and(|id| !id.is_empty())
-            }
-        };
-        if !same_zone {
-            state.records.clear();
-            state.zone_id = cfg.zone_id().map(String::from);
+        {
+            Some(s) if has_directory(Path::new(s)) => resolve_path(s, config),
+            Some(s) => PathBuf::from(s),
+            None if cfg!(windows) => "curl.exe".into(),
+            None => "curl".into(),
         }
-        // Only a lookup by name establishes the name -> ID mapping.
-        state.zone_name = if cfg.zone_id().is_some() { None } else { name };
-        Ok(state)
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create state dir {}: {e}", parent.display()))?;
-            }
-        }
-        let body = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("failed to serialize state: {e}"))?;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let tmp = path.with_added_extension(format!("{}.{stamp}.tmp", std::process::id()));
-        write_private_file(&tmp, format!("{body}\n").as_bytes())
-            .map_err(|e| format!("failed to write temp state {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!(
-                "failed to replace state {} -> {}: {e}",
-                tmp.display(),
-                path.display()
-            )
-        })?;
-        Ok(())
     }
 }
 
-fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    let result = file.write_all(content).and_then(|_| file.sync_all());
-    if result.is_err() {
-        drop(file);
-        let _ = fs::remove_file(path);
-    }
-    result
+fn has_directory(path: &Path) -> bool {
+    path.parent().is_some_and(|p| !p.as_os_str().is_empty())
 }
 
-pub fn lock_path(state: &Path) -> PathBuf {
-    state.with_added_extension("lock")
+pub fn lock_path(config: &Path) -> Result<PathBuf, String> {
+    config
+        .canonicalize()
+        .map(|real| real.with_added_extension("lock"))
+        .map_err(|e| format!("cannot resolve config {}: {e}", config.display()))
 }
 
 // Resolve existing symlinks even when the final file or directory is new.
@@ -504,7 +385,8 @@ mod tests {
             zone_id: None,
             api_token: Some("valid-token-123".into()),
             api_token_file: None,
-            state_file: None,
+            state_file: IgnoredAny,
+            debounce_ms: IgnoredAny,
             log_file: None,
             curl_path: None,
             curl_extra_args: vec![],
@@ -516,6 +398,8 @@ mod tests {
                 ttl: 120,
                 proxied: false,
                 comment: None,
+                exclude_temporary: IgnoredAny,
+                prefer_eui64: IgnoredAny,
             }],
         }
     }
@@ -555,44 +439,22 @@ mod tests {
     }
 
     #[test]
-    fn state_save_and_load_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("cf-ddns-test-{}", std::process::id()));
-        let path = dir.join("state.json");
-        let mut s = State {
-            zone_name: Some("example.com".into()),
-            zone_id: Some("zone123".into()),
-            records: BTreeMap::new(),
-        };
-        s.records.insert(
-            "AAAA:dev.example.com".into(),
-            RecordState {
-                record_id: "rec456".into(),
-                pinned: false,
-                last_ip: "2001:db8::1".into(),
-                last_ttl: Some(120),
-                last_proxied: Some(false),
-                last_comment: Some("home".into()),
-                updated_at_unix: 1_700_000_000,
-            },
-        );
-        s.save(&path).unwrap();
-        let loaded = State::load(&path, &sample_cfg()).unwrap();
-        assert_eq!(loaded.zone_id.as_deref(), Some("zone123"));
-        let rec = loaded.records.get("AAAA:dev.example.com").unwrap();
-        assert_eq!(rec.last_ip, "2001:db8::1");
-        assert_eq!(rec.last_ttl, Some(120));
-        assert_eq!(rec.last_proxied, Some(false));
-        assert_eq!(rec.last_comment.as_deref(), Some("home"));
-        let mut changed = sample_cfg();
-        changed.zone_id = Some("other-zone".into());
-        let reset = State::load(&path, &changed).unwrap();
-        assert!(reset.records.is_empty());
-        assert_eq!(reset.zone_id.as_deref(), Some("other-zone"));
-        changed.zone_id = None;
-        changed.zone = Some("other.example.com".into());
-        let reset = State::load(&path, &changed).unwrap();
-        assert!(reset.records.is_empty() && reset.zone_id.is_none());
-        let _ = fs::remove_dir_all(&dir);
+    fn rejects_typos_and_wrong_levels_but_accepts_legacy_options() {
+        let mut raw = serde_json::json!({
+            "zone":"example.com","debounce_ms":300,"state_file":"old.json",
+            "records":[{"name":"dev.example.com","interface":"en0",
+                "exclude_temporary":false,"prefer_eui64":true}]
+        });
+        let cfg = serde_json::from_value::<Config>(raw.clone()).unwrap();
+        assert!(!cfg.records[0].proxied);
+        for key in ["proxeyd", "recordid", "state_file", "debounce_ms"] {
+            raw["records"][0][key] = true.into();
+            let err = serde_json::from_value::<Config>(raw.clone()).unwrap_err();
+            assert!(err.to_string().contains(key));
+            raw["records"][0].as_object_mut().unwrap().remove(key);
+        }
+        raw["proxied"] = true.into();
+        assert!(serde_json::from_value::<Config>(raw).is_err());
     }
 
     #[test]
@@ -603,15 +465,14 @@ mod tests {
         fs::write(&config, "untouched").unwrap();
         let mut cfg = sample_cfg();
         cfg.validate_paths(&config, None).unwrap();
-        cfg.state_file = Some("./config.json".into());
+        cfg.api_token_file = Some("./config.json".into());
         assert!(cfg.validate_paths(&config, None).is_err());
-        cfg.state_file = None;
         cfg.api_token_file = Some("secrets/token".into());
         assert!(cfg
             .validate_paths(&config, Some(&dir.join("secrets/token")))
             .is_err());
         assert!(cfg
-            .validate_paths(&config, Some(&dir.join("state.json.lock")))
+            .validate_paths(&config, Some(&dir.join("config.json.lock")))
             .is_err());
         let alias = dir.join("alias");
         fs::hard_link(&config, &alias).unwrap();

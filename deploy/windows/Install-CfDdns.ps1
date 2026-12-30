@@ -13,8 +13,7 @@ if (-not (Test-Path -LiteralPath $BinarySource -PathType Leaf)) {
     throw "Binary not found: $BinarySource. Build with: cargo build --release"
 }
 
-function Resolve-ManagedPath([string]$Value, [string]$Default) {
-    if ([string]::IsNullOrWhiteSpace($Value)) { $Value = $Default }
+function Resolve-ManagedPath([string]$Value) {
     $Value = $Value.Trim().Replace('/', '\')
     if ($Value -match '^[A-Za-z]:\\') {
         $path = $Value
@@ -47,8 +46,7 @@ function Protect-ManagedPath([string]$Path, [bool]$Directory) {
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
-# Never reset the ACL of an external directory. Newly created state, lock and
-# temporary files must inherit the same restrictions as the destination.
+# Never reset the ACL of an external token directory.
 function Assert-PrivatePath([string]$Path, [bool]$Directory) {
     $acl = Get-Acl -LiteralPath $Path
     $sid = [System.Security.Principal.SecurityIdentifier]
@@ -86,14 +84,13 @@ try {
     throw "Invalid JSON in $cfgPath"
 }
 
-$state = Resolve-ManagedPath $cfg.state_file 'state.json'
-$files = @($cfgPath, $binDest, $logFile, $state, "$state.lock")
+$files = @($cfgPath, $binDest, $logFile, "$cfgPath.lock")
 if (![string]::IsNullOrWhiteSpace($cfg.api_token_file)) {
-    $token = Resolve-ManagedPath $cfg.api_token_file ''
+    $token = Resolve-ManagedPath $cfg.api_token_file
     $files += $token
 }
 if (($files | Sort-Object -Unique).Count -ne $files.Count) {
-    throw "Conflicting configuration, binary, log, token or state paths."
+    throw "Conflicting configuration, binary, log, token or lock paths."
 }
 $dirs = @($InstallDir)
 foreach ($file in $files) {
@@ -157,7 +154,7 @@ Register-ScheduledTask `
     -Force | Out-Null
 
 Start-ScheduledTask -TaskName $TaskName
-Write-Host "Installed and started Scheduled Task '$TaskName'"
+Write-Host "Installed and requested startup of Scheduled Task '$TaskName'"
 Write-Host "  binary: $binDest"
 Write-Host "  config: $cfgPath"
 Write-Host "  log:    $logFile"

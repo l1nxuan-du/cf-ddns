@@ -5,7 +5,7 @@ use std::ffi::CStr;
 use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::sync::mpsc::Sender;
 
@@ -22,7 +22,9 @@ const RTMGRP_IPV6_IFADDR: u32 = 0x100;
 
 const NLM_F_REQUEST: u16 = 0x01;
 const NLM_F_DUMP: u16 = 0x300;
+const NLM_F_DUMP_INTR: u16 = 0x10;
 const NLMSG_DONE: u16 = 3;
+const NLMSG_OVERRUN: u16 = 4;
 const NLMSG_ERROR: u16 = 2;
 
 const IFA_ADDRESS: u16 = 1;
@@ -98,6 +100,7 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
         ));
     }
 
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let req = GetAddrReq {
         hdr: NlMsgHdr {
             nlmsg_len: mem::size_of::<GetAddrReq>() as u32,
@@ -117,66 +120,82 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
 
     let sent = unsafe {
         libc::send(
-            fd,
+            fd.as_raw_fd(),
             &req as *const GetAddrReq as *const libc::c_void,
             mem::size_of::<GetAddrReq>(),
             0,
         )
     };
     if sent < 0 {
-        let err = io::Error::last_os_error();
-        unsafe { libc::close(fd) };
-        return Err(format!("netlink RTM_GETADDR send failed: {err}"));
+        return Err(format!(
+            "netlink RTM_GETADDR send failed: {}",
+            io::Error::last_os_error()
+        ));
     }
 
+    read_address_dump(|buf| {
+        // MSG_TRUNC reports the full datagram length even when it exceeds our buffer.
+        let n = unsafe {
+            libc::recv(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_TRUNC,
+            )
+        };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    })
+}
+
+fn read_address_dump(
+    mut receive: impl FnMut(&mut [u8]) -> io::Result<usize>,
+) -> Result<Vec<InterfaceAddr>, String> {
     let mut results = Vec::new();
     let mut buf = vec![0u8; 32768];
-    let mut done = false;
-
-    while !done {
-        let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            unsafe { libc::close(fd) };
-            return Err(format!("netlink RTM_GETADDR recv failed: {err}"));
-        }
-        if n == 0 {
-            break;
-        }
-        let total = n as usize;
+    loop {
+        let total = match receive(&mut buf) {
+            Ok(n) if n > 0 && n <= buf.len() => n,
+            Ok(_) => return Err("netlink RTM_GETADDR incomplete datagram".into()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("netlink RTM_GETADDR recv failed: {err}")),
+        };
         let mut off = 0usize;
-
-        while off + mem::size_of::<NlMsgHdr>() <= total {
+        while off < total {
+            if total - off < mem::size_of::<NlMsgHdr>() {
+                return Err("netlink RTM_GETADDR header truncated".into());
+            }
             let hdr = unsafe { ptr::read_unaligned(buf.as_ptr().add(off) as *const NlMsgHdr) };
             let msg_len = hdr.nlmsg_len as usize;
-            if msg_len < mem::size_of::<NlMsgHdr>() || off + msg_len > total {
-                unsafe { libc::close(fd) };
+            if msg_len < mem::size_of::<NlMsgHdr>() || msg_len > total - off {
                 return Err("netlink RTM_GETADDR message truncated".into());
             }
-            if hdr.nlmsg_type == NLMSG_DONE {
-                done = true;
-                break;
+            // Any fragment, including DONE, can invalidate the entire snapshot.
+            if hdr.nlmsg_flags & NLM_F_DUMP_INTR != 0 || hdr.nlmsg_type == NLMSG_OVERRUN {
+                return Err("netlink RTM_GETADDR dump interrupted".into());
             }
-            if hdr.nlmsg_type == NLMSG_ERROR {
-                let err_off = off + mem::size_of::<NlMsgHdr>();
-                let code = if err_off + 4 <= off + msg_len {
-                    unsafe { ptr::read_unaligned(buf.as_ptr().add(err_off) as *const i32) }
-                } else {
-                    -1
-                };
+            if matches!(hdr.nlmsg_type, NLMSG_DONE | NLMSG_ERROR) {
+                let payload = &buf[off + mem::size_of::<NlMsgHdr>()..off + msg_len];
+                let code = payload
+                    .first_chunk()
+                    .copied()
+                    .map(i32::from_ne_bytes)
+                    .ok_or("netlink RTM_GETADDR status truncated")?;
                 if code != 0 {
-                    unsafe { libc::close(fd) };
                     return Err(format!("netlink RTM_GETADDR error code {code}"));
                 }
-                done = true;
-                break;
+                // A zero NLMSG_ERROR is only an acknowledgement.
+                if hdr.nlmsg_type == NLMSG_DONE {
+                    return Ok(results);
+                }
             }
-            if hdr.nlmsg_type == RTM_NEWADDR
-                && msg_len >= mem::size_of::<NlMsgHdr>() + mem::size_of::<IfAddrMsg>()
-            {
+            if hdr.nlmsg_type == RTM_NEWADDR {
+                if msg_len < mem::size_of::<NlMsgHdr>() + mem::size_of::<IfAddrMsg>() {
+                    return Err("netlink RTM_GETADDR address truncated".into());
+                }
                 let ifa_off = off + mem::size_of::<NlMsgHdr>();
                 let ifa =
                     unsafe { ptr::read_unaligned(buf.as_ptr().add(ifa_off) as *const IfAddrMsg) };
@@ -194,7 +213,7 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
                         unsafe { ptr::read_unaligned(buf.as_ptr().add(rta_off) as *const RtAttr) };
                     let rta_len = rta.rta_len as usize;
                     if rta_len < mem::size_of::<RtAttr>() || rta_off + rta_len > msg_end {
-                        break;
+                        return Err("netlink RTM_GETADDR attribute truncated".into());
                     }
                     let val_start = rta_off + mem::size_of::<RtAttr>();
                     let val = &buf[val_start..rta_off + rta_len];
@@ -263,9 +282,6 @@ pub fn list_addresses() -> Result<Vec<InterfaceAddr>, String> {
             off += align4(msg_len);
         }
     }
-
-    unsafe { libc::close(fd) };
-    Ok(results)
 }
 
 pub fn start_watcher(tx: Sender<WatchEvent>) -> Result<WatcherGuard, String> {
@@ -322,4 +338,56 @@ fn is_network_event(buf: &[u8]) -> bool {
         off += align4(msg_len);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(kind: u16, flags: u16, payload: &[u8]) -> Vec<u8> {
+        let len = mem::size_of::<NlMsgHdr>() + payload.len();
+        let mut bytes = vec![0u8; len];
+        bytes[..4].copy_from_slice(&(len as u32).to_ne_bytes());
+        bytes[4..6].copy_from_slice(&kind.to_ne_bytes());
+        bytes[6..8].copy_from_slice(&flags.to_ne_bytes());
+        bytes[mem::size_of::<NlMsgHdr>()..].copy_from_slice(payload);
+        bytes
+    }
+
+    fn dump(parts: &[&[u8]]) -> Result<Vec<InterfaceAddr>, String> {
+        let mut parts = parts.iter();
+        read_address_dump(|buf| {
+            let part = parts.next().expect("missing terminal response");
+            buf[..part.len()].copy_from_slice(part);
+            Ok(part.len())
+        })
+    }
+
+    #[test]
+    fn only_complete_consistent_address_dumps_are_used() {
+        let mut body = vec![libc::AF_INET as u8, 8, 0, 0];
+        body.extend(1u32.to_ne_bytes()); // loopback interface index
+        body.extend(8u16.to_ne_bytes());
+        body.extend(IFA_LOCAL.to_ne_bytes());
+        body.extend([127, 0, 0, 1]);
+        let addr = message(RTM_NEWADDR, 0, &body);
+        let done = message(NLMSG_DONE, 0, &0i32.to_ne_bytes());
+        let ack = message(NLMSG_ERROR, 0, &0i32.to_ne_bytes());
+        let rows = dump(&[&ack, &addr, &done]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        for bad in [
+            message(RTM_NEWADDR, NLM_F_DUMP_INTR, &body),
+            message(NLMSG_DONE, NLM_F_DUMP_INTR, &0i32.to_ne_bytes()),
+            message(NLMSG_DONE, 0, &(-4i32).to_ne_bytes()),
+            message(NLMSG_ERROR, 0, &(-5i32).to_ne_bytes()),
+            message(NLMSG_OVERRUN, 0, &[]),
+            message(NLMSG_DONE, 0, &[]),
+            Vec::new(),
+        ] {
+            assert!(dump(&[&addr, &bad, &done]).is_err(), "{bad:?}");
+        }
+        assert!(read_address_dump(|buf| Ok(buf.len() + 1)).is_err());
+    }
 }

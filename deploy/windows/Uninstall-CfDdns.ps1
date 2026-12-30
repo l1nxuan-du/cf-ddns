@@ -7,17 +7,21 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+# Select the root task registered by Install-CfDdns. A failed query must abort.
+$existing = Get-ScheduledTask | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $TaskName }
 if ($existing) {
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 500
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+    Stop-ScheduledTask -InputObject $existing
+    $task = Get-ScheduledTask -TaskPath '\' -TaskName $TaskName
+    if ($task.State -notin 'Ready', 'Disabled') {
+        throw "Cannot confirm task '$TaskName' stopped. Keeping the task and binary."
+    }
+    Unregister-ScheduledTask -InputObject $task -Confirm:$false
 }
 
 $binDest = Join-Path $InstallDir "cf-ddns.exe"
-if (Test-Path $binDest) {
-    Remove-Item -Force $binDest
+if (Test-Path -LiteralPath $binDest) {
+    Remove-Item -Force -LiteralPath $binDest
 }
 
-Write-Host "Stopped and removed Scheduled Task '$TaskName' and binary."
-Write-Host "Config and token in $InstallDir were preserved."
+Write-Host "Removed Scheduled Task '$TaskName' and binary."
+Write-Host "Config, credentials, lock files and any legacy cache were preserved."

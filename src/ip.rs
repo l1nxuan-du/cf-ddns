@@ -63,41 +63,33 @@ impl InterfaceAddr {
     }
 }
 
-/// Returns true only for Global Unicast IPv6 addresses (2000::/3).
-/// Excludes link-local (fe80::/10), ULA (fc00::/7, e.g. fdfe::), loopback (::1), multicast, etc.
+/// Exclude documentation and non-global protocol assignments inside 2000::/3
+/// per the IANA IPv6 Special-Purpose Registry. Teredo and 6to4 depend on routing.
 pub fn is_global_unicast_v6(ip: Ipv6Addr) -> bool {
-    let seg0 = ip.segments()[0];
-    (seg0 & 0xe000) == 0x2000
+    let [a, b, ..] = ip.segments();
+    if a == 0x2001 && (1..=0x1ff).contains(&b) {
+        // Globally reachable exceptions in 2001::/23, excluding Teredo above.
+        return matches!(
+            ip.segments(),
+            [_, 1, 0, 0, 0, 0, 0, 1..=3] | [_, 3, ..] | [_, 4, 0x112, ..] | [_, 0x20..=0x3f, ..]
+        );
+    }
+    (0x2000..=0x3fff).contains(&a) && !matches!((a, b), (0x2001, 0xdb8) | (0x3fff, 0..=0x0fff))
 }
 
-/// Returns true only for publicly routable IPv4 unicast addresses.
-/// Excludes RFC1918 private, loopback, link-local, CGNAT (100.64/10), fake-ip (198.18/15), multicast, etc.
+/// Exclude non-global addresses per the IANA IPv4 Special-Purpose Registry.
 pub fn is_global_unicast_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
-    if a == 0
-        || ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-    {
+    if ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_documentation() {
         return false;
     }
-    // 100.64.0.0/10 (CGNAT / Tailscale)
-    if a == 100 && (b & 0xc0) == 0x40 {
-        return false;
+    match ip.octets() {
+        [0 | 224..=255, ..] => false, // this network, multicast and reserved
+        [100, 64..=127, ..] => false, // carrier-grade NAT
+        [192, 0, 0, last] => matches!(last, 9 | 10), // global exceptions in 192.0.0.0/24
+        [192, 88, 99, 2] => false,    // 6a44 relay
+        [198, 18 | 19, ..] => false,  // benchmarking / fake IPs
+        _ => true,
     }
-    // 198.18.0.0/15 (benchmarking / Clash fake-ip)
-    if a == 198 && (b == 18 || b == 19) {
-        return false;
-    }
-    // Reserved >= 240.0.0.0/4
-    if a >= 240 {
-        return false;
-    }
-    true
 }
 
 /// Checks if an IPv6 address has an EUI-64 modified interface identifier (bytes 11..13 == 0xff, 0xfe).
@@ -188,6 +180,8 @@ mod tests {
             ttl: 120,
             proxied: false,
             comment: None,
+            exclude_temporary: serde::de::IgnoredAny,
+            prefer_eui64: serde::de::IgnoredAny,
         }
     }
 
@@ -287,6 +281,69 @@ mod tests {
             select_address(&[old_lt, new_lt.clone()], &mk_rec("en0")),
             Some(new_lt.ip)
         );
+    }
+
+    #[test]
+    fn non_global_addresses_never_win_even_when_permanent() {
+        for (kind, public, special) in [
+            (
+                RecordType::A,
+                "1.1.1.1",
+                &["192.0.0.2", "192.0.0.8", "192.0.0.170", "192.88.99.2"][..],
+            ),
+            (
+                RecordType::Aaaa,
+                "2606:4700:4700::1111",
+                &[
+                    "2001:db8::1",
+                    "2001:2::1",
+                    "3fff::42",
+                    "3fff:fff::1",
+                    "2001:1ff::1",
+                ][..],
+            ),
+        ] {
+            let rec = RecordConfig {
+                record_type: kind,
+                ..mk_rec("en0")
+            };
+            let mut addresses = Vec::new();
+            for s in special {
+                addresses.push(InterfaceAddr {
+                    ip: s.parse().unwrap(),
+                    is_permanent: true,
+                    ..mk_v6("en0", "::1")
+                });
+                assert_eq!(select_address(&addresses, &rec), None, "{s}");
+            }
+            let ip = public.parse().unwrap();
+            addresses.push(InterfaceAddr {
+                ip,
+                ..mk_v6("en0", "::1")
+            });
+            assert_eq!(select_address(&addresses, &rec), Some(ip));
+        }
+    }
+
+    #[test]
+    fn preserves_global_exceptions_and_adjacent_prefixes() {
+        for s in ["192.0.0.9", "192.0.0.10", "192.0.1.1", "192.88.100.1"] {
+            assert!(is_global_unicast_v4(s.parse().unwrap()), "{s}");
+        }
+        for s in [
+            "2001::1",
+            "2002::1",
+            "2001:1::3",
+            "2001:3::1",
+            "2001:4:112::1",
+            "2001:20::1",
+            "2001:3f::1",
+            "2001:200::1",
+            "2001:db9::1",
+            "3fff:1000::1",
+        ] {
+            assert!(is_global_unicast_v6(s.parse().unwrap()), "{s}");
+        }
     }
 
     #[test]
